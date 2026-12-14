@@ -1,5 +1,6 @@
 """Аудио без внешнего ffmpeg: ресемплинг и кодирование через PyAV (идёт вместе с faster-whisper)."""
 import wave
+from pathlib import Path
 
 import numpy as np
 
@@ -47,19 +48,27 @@ def write_m4a(path, left, right=None, bitrate=48000):
         st[0:len(left) * 2:2] = left
         st[1:len(right) * 2:2] = right
     layout, ch = ("mono", 1) if mono else ("stereo", 2)
-    with av.open(str(path), "w", format="mp4") as out:
-        stream = out.add_stream("aac", rate=RATE)
-        stream.layout = layout
-        stream.bit_rate = bitrate
-        step = 1024
-        for i in range(0, n, step):
-            chunk = st[i * ch:(i + step) * ch].reshape(1, -1)
-            frame = av.AudioFrame.from_ndarray(chunk, format="s16", layout=layout)
-            frame.sample_rate, frame.pts = RATE, i
-            for packet in stream.encode(frame):
+    path = Path(path)
+    staged = path.with_suffix(path.suffix + ".tmp")
+    try:
+        with av.open(str(staged), "w", format="mp4") as out:
+            stream = out.add_stream("aac", rate=RATE)
+            stream.layout = layout
+            stream.bit_rate = bitrate
+            step = 1024
+            for i in range(0, n, step):
+                chunk = st[i * ch:(i + step) * ch].reshape(1, -1)
+                frame = av.AudioFrame.from_ndarray(chunk, format="s16", layout=layout)
+                frame.sample_rate, frame.pts = RATE, i
+                for packet in stream.encode(frame):
+                    out.mux(packet)
+            for packet in stream.encode(None):
                 out.mux(packet)
-        for packet in stream.encode(None):
-            out.mux(packet)
+        if not has_audio(staged):
+            raise ValueError(f"Audio output is incomplete: {path}")
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def duration_seconds(path):
@@ -67,3 +76,11 @@ def duration_seconds(path):
     import av
     with av.open(str(path)) as c:
         return c.duration / 1_000_000 if c.duration else None
+
+
+def has_audio(path):
+    """Return whether the saved audio container opens and has a positive duration."""
+    try:
+        return (duration_seconds(path) or 0) > 0
+    except (OSError, ValueError):
+        return False

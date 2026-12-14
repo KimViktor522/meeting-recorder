@@ -9,7 +9,9 @@ import re
 import shutil
 import time
 
-from . import audio, importer, llm, models, rules, settings
+import numpy as np
+
+from . import audio, importer, llm, models, rules, settings, tasks
 
 SPEAKER = {"ru": {"mic": "Я", "system": "Собеседник"}, "en": {"mic": "Me", "system": "Other"}}
 PROMPTS = {
@@ -41,8 +43,11 @@ LABELS = {"ru": ("Протокол", "Проект не определён ав�
                  "нет источника", "Проверка источников: подтверждено ссылок — {}, снято несуществующих — {}, пунктов без источника — {}."),
           "en": ("Minutes", "Project was not detected. Suggestion: **{}**. Move the folder manually.", "transcript", "audio", "not detected",
                  "no source", "Source check: {} references confirmed, {} nonexistent removed, {} items without a source.")}
+STAGE = {"audio": "Подготовка звука", "recog": "Распознавание речи, дорожка", "save": "Сохранение", "proto": "Составление протокола (ИИ)…"}
+_title = [""]
 REF = re.compile(r"\[(\d{1,3}):(\d{2})\]")
 NEEDS_SOURCE = ("реш", "задач", "открыт", "decision", "action", "open")
+CHUNK_SEC = 600  # ponytail: стык кусков может разрезать фразу; апгрейд — перекрытие и склейка
 SNAP = 15  # сек: ссылка, не совпавшая с репликой, но близкая к ней, «прилипает» к ближайшей
 
 
@@ -57,6 +62,19 @@ def log(msg):
         f.write(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {msg}\n")
 
 
+def stage(text=None, title=None):
+    """Этап обработки для окна «Статус»: файл stage.txt (другой процесс). None — обработка закончилась.
+    ponytail: один файл, показывается последняя обработка."""
+    f = settings.data_dir() / "stage.txt"
+    try:
+        if text is None:
+            f.unlink(missing_ok=True)
+        else:
+            f.write_text(f"{title or ''}" + chr(10) + text, encoding="utf-8")
+    except OSError:
+        pass
+
+
 # ---------- звук и распознавание ----------
 def prepare_audio(d, meta):
     """Live: mic16/system16 + стерео audio.m4a. Импорт: mono16 из медиа + моно audio.m4a (если есть медиа)."""
@@ -65,13 +83,37 @@ def prepare_audio(d, meta):
         if imp["media"]:
             if not (d / "mono16.wav").exists():
                 audio.save_wav(d / "mono16.wav", audio.to_16k_mono(imp["media"]))
-            if not (d / "audio.m4a").exists():
+            if not audio.has_audio(d / "audio.m4a"):
                 audio.write_m4a(d / "audio.m4a", audio.read_pcm(d / "mono16.wav"))
         return
-    for name in ("mic", "system"):
-        if not (d / f"{name}16.wav").exists():
-            audio.save_wav(d / f"{name}16.wav", audio.to_16k_mono(d / f"{name}.wav"))
-    if not (d / "audio.m4a").exists():
+    if not (d / "mic16.wav").exists():
+        audio.save_wav(d / "mic16.wav", audio.to_16k_mono(d / "mic.wav"))
+    # Системный звук мог быть записан с нескольких выходов (system.wav, system2.wav, ...) —
+    # сводим их в один канал «Собеседник».
+    sys_files = sorted(d.glob("system*.wav"), key=lambda p: (len(p.name), p.name))
+    if not (d / "system16.wav").exists():
+        parts = []
+        for p in sys_files:
+            if p.name == "system16.wav" or p.stat().st_size < 100:
+                continue  # пустой loopback-канал (молчащий выход) — пропускаем
+            try:
+                pcm = audio.to_16k_mono(p)
+            except Exception:
+                continue
+            if float(np.abs(pcm.astype(np.float32)).max(initial=0.0)) < 1.0 / 32768:
+                continue  # цифровая тишина: loopback не получил данных (файл забит нулями Track._pad)
+            parts.append(pcm)
+        if not parts:
+            parts = [np.zeros(0, dtype=np.int16)]
+        n = max(len(p) for p in parts)
+        mixed = np.zeros(n, dtype=np.int16)
+        for p in parts:
+            seg = mixed[:len(p)].astype(np.int32)
+            take = np.abs(p) > np.abs(seg)  # берём громче из выходов, громкость не падает
+            seg[take] = p[take]
+            mixed[:len(p)] = np.clip(seg, -32768, 32767).astype(np.int16)
+        audio.save_wav(d / "system16.wav", mixed)
+    if not audio.has_audio(d / "audio.m4a"):
         audio.write_m4a(d / "audio.m4a", audio.read_pcm(d / "mic16.wav"), audio.read_pcm(d / "system16.wav"))
 
 
@@ -80,10 +122,18 @@ def run_whisper(cfg, tracks):
     model = models.load_model(cfg["whisper"]["model"])
     wl = cfg["whisper"].get("language", "auto")
     segs = []
-    for wav, who in tracks:
-        it, _ = model.transcribe(audio.load_wav(wav), language=None if wl in ("auto", "") else wl, vad_filter=True,
-                                 beam_size=1, condition_on_previous_text=False)
-        segs += [{"start": round(s.start, 1), "who": who, "text": s.text.strip()} for s in it if s.text.strip()]
+    step = CHUNK_SEC * audio.RATE  # whisper считает спектрограмму всей дорожки разом: на 80+ мин это MemoryError, режем на куски
+    for n, (wav, who) in enumerate(tracks):
+        pcm = audio.load_wav(wav)
+        for off in range(0, len(pcm), step):
+            it, _ = model.transcribe(pcm[off:off + step], language=None if wl in ("auto", "") else wl, vad_filter=True,
+                                     beam_size=1, condition_on_previous_text=False)
+            base = off / audio.RATE
+            for s in it:
+                if s.text.strip():
+                    segs.append({"start": round(base + s.start, 1), "who": who, "text": s.text.strip()})
+            stage(f"{STAGE['recog']} {n + 1}/{len(tracks)}: {min(99, int((off + step) / len(pcm) * 100))}%", _title[0])
+        del pcm
     segs.sort(key=lambda s: s["start"])
     return segs
 
@@ -188,10 +238,13 @@ def write_protocol(d, cfg, lang):
 def process(work, cfg):
     lang = settings.ui_language(cfg)
     meta = json.loads((work / "meta.json").read_text(encoding="utf-8"))
+    _title[0] = meta["title"]
+    stage(STAGE["audio"], _title[0])
     prepare_audio(work, meta)
     segs = get_segments(work, cfg, lang, meta)
     md = transcript_md(segs) or "_No speech recognized._"
     (work / "transcript.md").write_text(md + "\n", encoding="utf-8")
+    stage(STAGE["save"], _title[0])
     ctx = " ".join([meta["title"], *meta.get("attendees", []), *meta.get("titles", [])])
     project, hint = meta.get("project_rule"), None
     if not project:
@@ -209,35 +262,56 @@ def process(work, cfg):
     imp = meta.get("import")
     (work / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     shutil.move(str(work), str(final))
-    for junk in ("mic16.wav", "system16.wav", "mic.wav", "system.wav", "mono16.wav", "transcript.json"):
-        (final / junk).unlink(missing_ok=True)  # сырьё удаляем, только когда audio.m4a и транскрипт уже на месте
     if imp and imp.get("media") and imp.get("keep_original"):
         src = pathlib.Path(imp["media"])
         shutil.copy2(src, final / ("source" + src.suffix.lower()))
+    # After the move, the recording and its intermediate files are under final.
+    final_audio = final / "audio.m4a"
+    if audio.has_audio(final_audio) and (final / "transcript.md").stat().st_size:
+        junk_names = {"mic16.wav", "mic.wav", "mono16.wav", "transcript.json"}
+        junk_names.update(p.name for p in final.glob("system*.wav") if re.fullmatch(r"system\d*\.wav", p.name))
+        for name in junk_names:
+            (final / name).unlink(missing_ok=True)
     log(f"DONE {final} project={project} hint={hint}")
     if cfg["protocol"]["provider"] != "none":
         try:
+            stage(STAGE["proto"], _title[0])
             write_protocol(final, cfg, lang)
         except Exception as e:
             log(f"PROTOCOL FAIL {final}: {e!r}")
             with open(work_root() / "pending_protocols.txt", "a", encoding="utf-8") as f:
                 f.write(str(final) + "\n")
+    try:  # задачи из протокола в Google Tasks (если включены)
+        tasks.sync(final, cfg, lang)
+    except Exception as e:
+        log(f"TASKS FAIL {final}: {e!r}")
     return final
 
 
 def retry(cfg):
     pending = work_root() / "pending_protocols.txt"
-    if not pending.exists():
-        return
-    lang, left = settings.ui_language(cfg), []
-    for f in dict.fromkeys(pathlib.Path(x) for x in pending.read_text(encoding="utf-8").splitlines() if x.strip()):
-        try:
-            if (f / "transcript.md").exists() and not (f / "protocol.md").exists():
-                write_protocol(f, cfg, lang)
-        except Exception as e:
-            log(f"RETRY FAIL {f}: {e!r}")
-            left.append(str(f))
-    pending.write_text("\n".join(left) + ("\n" if left else ""), encoding="utf-8")
+    lang = settings.ui_language(cfg)
+    if pending.exists():
+        left = []
+        for f in dict.fromkeys(pathlib.Path(x) for x in pending.read_text(encoding="utf-8").splitlines() if x.strip()):
+            try:
+                if (f / "transcript.md").exists() and not (f / "protocol.md").exists():
+                    write_protocol(f, cfg, lang)
+                    tasks.sync(f, cfg, lang)  # протокол появился — задачи можно разобрать
+            except Exception as e:
+                log(f"RETRY FAIL {f}: {e!r}")
+                left.append(str(f))
+        pending.write_text("\n".join(left) + ("\n" if left else ""), encoding="utf-8")
+    if (cfg.get("tasks") or {}).get("enabled") and (cfg["tasks"].get("mode", "review") == "auto"):
+        for f in tasks.pending_folders():  # не созданные при обработке задачи — снова
+            try:
+                st = tasks.load_state(f)
+                if any(i.get("status") == "pending" for i in st["items"]):
+                    ok, fail = tasks.create_state(f, st, cfg, lang)
+                    if fail:
+                        log(f"RETRY TASKS FAIL {f}: ok={ok} fail={fail}")
+            except Exception as e:
+                log(f"RETRY TASKS FAIL {f}: {e!r}")
 
 
 def run_locked(fn, *args):
@@ -257,4 +331,5 @@ def run_locked(fn, *args):
         log(f"FAIL {args!r}: {e!r}")  # сырые файлы остались — повтор: --process <папка>
         raise
     finally:
+        stage(None)
         lock.unlink(missing_ok=True)

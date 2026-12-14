@@ -4,6 +4,7 @@ import pathlib
 import sys
 import tempfile
 import threading
+from tkinter import ttk
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 os.environ["MR_HOME"] = tempfile.mkdtemp(prefix="mr_ui_")
@@ -51,23 +52,37 @@ def scenario():
     try:
         u._open_settings(0)
         w = u.settings_win
-        assert len(w.nb.tabs()) == 8  # все вкладки построены (в т.ч. каталог моделей, протокол, календарь, о программе)
+        assert len(w.nb.tabs()) == 9  # все вкладки построены (в т.ч. каталог моделей, протокол, календарь, задачи, о программе)
         w.cfg["projects"].append({"name": "P1", "path": "", "keywords": ["alpha"]})
         w.cfg["rules"].append({"name": "r", "match": ["x"], "action": "skip", "project": ""})
         w.rules_tbl.refresh()
         w.model.set("base")
         w.auto.set(True)
         w.cal_on.set(True)
-        w.cal_url.set("https://example.com/secret.ics")
+        w.cal_txt.delete("1.0", "end")
+        w.cal_txt.insert("1.0", "https://example.com/secret.ics")
         w.p_key.set("sk-secret")
         w.prov.set(w.t("prov_openai"))
         w.on_provider()
+        w.tsk_on.set(True)
+        w.tsk_names.set("Я, Виктор")
+        w.tk_sec.set("g-secret")
+        w.tk_ref.set("g-refresh")
         assert w.apply()
         # переоткрытие показывает сохранённое
         w.win.destroy()
         u._open_settings(0)
-        assert u.settings_win.cal_url.get() == "https://example.com/secret.ics"
+        assert "https://example.com/secret.ics" in u.settings_win.cal_txt.get("1.0", "end").strip()
         assert u.settings_win.key_stored == "sk-secret"
+        # панель «Сохранить/Применить» видна и на самой высокой вкладке (задачи)
+        u.settings_win.nb.select(7)
+        u.root.update()
+        w2 = u.settings_win
+        bars = [c for c in w2.win.children.values() if isinstance(c, ttk.Frame)]
+        save_btn = next(b for bar in bars for b in bar.children.values()
+                        if isinstance(b, ttk.Button) and b.cget("text") == w2.t("save"))
+        assert save_btn.winfo_ismapped() and save_btn.winfo_rooty() + save_btn.winfo_height() <= w2.win.winfo_rooty() + w2.win.winfo_height(), \
+            "кнопка Сохранить вытеснена за пределы окна"
         u.settings_win.win.destroy()
         # окно диагностики: кнопки, события, снимок детектора
         u._open_diag()
@@ -102,7 +117,9 @@ assert not err, err[0]
 saved = settings.load()
 assert saved["whisper"]["model"] == "base" and app.auto is True
 assert saved["protocol"]["provider"] == "openai" and saved["protocol"]["base_url"].startswith("https://api.openai.com")
+assert saved["tasks"]["enabled"] and saved["tasks"]["my_names"] == ["Я", "Виктор"] and saved["tasks"]["mode"] == "review"
 raw = settings.config_path().read_text(encoding="utf-8")
 assert "sk-secret" not in raw and "secret.ics" not in raw  # секреты в файле зашифрованы
+assert "g-secret" not in raw and "g-refresh" not in raw
 assert saved["projects"][0]["name"] == "P1" and saved["rules"][0]["action"] == "skip"
 print("test_ui OK")

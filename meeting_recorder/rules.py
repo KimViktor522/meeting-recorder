@@ -37,13 +37,14 @@ def slug(text, limit=50):
 
 
 def meetings_root(project, cfg):
-    """Куда класть встречи: <папка проекта>/Встречи (в англ. интерфейсе — Meetings) или <output>/_Inbox/…"""
-    folder = "Встречи" if settings.ui_language(cfg) == "ru" else "Meetings"
-    for p in cfg["projects"]:
-        if p["name"] == project:
-            base = pathlib.Path(p["path"]) if p.get("path") else settings.output_dir(cfg) / slug(p["name"])
-            return base / folder
-    return settings.output_dir(cfg) / "_Inbox" / folder
+    """Встречи проекта — в его папку, если она задана (поле «Папка»); иначе в <output>/_Inbox/Встречи/<проект>/
+    (без проекта — «Без проекта»); внутри — <дата>_<тема>."""
+    ru = settings.ui_language(cfg) == "ru"
+    known = next((p for p in cfg["projects"] if p["name"] == project), None)
+    if known and str(known.get("path", "")).strip():
+        return pathlib.Path(known["path"].strip())
+    base = settings.output_dir(cfg) / "_Inbox" / ("Встречи" if ru else "Meetings")
+    return base / (slug(project) if known else ("Без проекта" if ru else "Unassigned"))
 
 
 def _norm(text):

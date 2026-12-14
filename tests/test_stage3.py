@@ -11,7 +11,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 os.environ["MR_HOME"] = tempfile.mkdtemp(prefix="mr_s3_")
 
-from meeting_recorder import capture, importer, llm, models, process, settings  # noqa: E402
+from meeting_recorder import capture, importer, llm, models, process, rules, settings  # noqa: E402
 
 # ---------- C1: окно должно принадлежать приложению, которое держит микрофон ----------
 CODE = ("C:#Users#u#AppData#Local#Programs#Microsoft VS Code#Code.exe", r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code\Code.exe")
@@ -111,11 +111,15 @@ with wave.open(str(wav), "wb") as w:
 # а) медиа + готовый транскрипт: распознавание не запускается, копия исходника по желанию
 models.load_model = lambda name: (_ for _ in ()).throw(AssertionError("whisper не должен запускаться при готовом транскрипте"))
 work = importer.import_meeting(cfg, media=wav, transcript=vtt, title="Alpha sync", date="2026-05-04T10:00", keep_original=True)
+(work / "system2.wav").write_bytes(wav.read_bytes())
+(work / "audio.m4a").write_bytes(b"partial output from a previous run")
 final = process.process(work, cfg)
-assert final.parent.parent.name == "Alpha" and final.name.startswith("2026-05-04_Alpha_sync"), final  # проект — по названию встречи
+assert final.parent == rules.meetings_root("Alpha", cfg) and final.name.startswith("2026-05-04_Alpha_sync"), final  # проект — по названию встречи
 for name in ("audio.m4a", "transcript.md", "protocol.md", "source.wav", "meta.json"):
     assert (final / name).exists(), name
 assert not (final / "mono16.wav").exists() and wav.exists()  # исходник не тронут
+assert not (final / "system2.wav").exists()
+assert process.audio.has_audio(final / "audio.m4a")
 t = (final / "transcript.md").read_text(encoding="utf-8")
 assert "[00:05] **Анна:** Начинаем встречу" in t
 prot = (final / "protocol.md").read_text(encoding="utf-8")
@@ -126,7 +130,7 @@ assert "[мм:сс]" in MD_SEEN[-1][0]  # промт требует источн
 models.load_model = lambda name: FakeModel()
 work = importer.import_meeting(cfg, media=wav, title="Только звук", date="2026-05-05")
 final2 = process.process(work, cfg)
-assert final2.parent.parent.name == "Alpha"  # по словам в разговоре (3 совпадения)
+assert final2.parent == rules.meetings_root("Alpha", cfg)  # по словам в разговоре (3 совпадения)
 assert (final2 / "transcript.md").read_text(encoding="utf-8").startswith("[00:02] alpha первый")
 assert not (final2 / "source.wav").exists()  # без keep_original копии нет
 

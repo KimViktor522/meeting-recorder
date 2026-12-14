@@ -41,7 +41,11 @@ assert rules.pick_project("alpha erp alpha", cfg)[0] == "Alpha"
 assert rules.pick_project("nothing", cfg) == (None, None)
 p, hint = rules.pick_project("alpha beta", cfg)
 assert p is None and hint in ("Alpha", "Beta")
-assert str(rules.meetings_root(None, cfg)).endswith(os.path.join("_Inbox", "Meetings"))
+assert str(rules.meetings_root(None, cfg)).endswith(os.path.join("_Inbox", "Meetings", "Unassigned"))
+cfg["projects"].append({"name": "Gamma", "path": "D:/tmp/gamma", "keywords": []})
+assert str(rules.meetings_root("Gamma", cfg)) == str(pathlib.PurePath("D:/tmp/gamma"))  # заданная папка проекта используется
+cfg["projects"].append({"name": "Delta", "path": "  ", "keywords": []})
+assert str(rules.meetings_root("Delta", cfg)).endswith(os.path.join("_Inbox", "Meetings", "Delta"))  # пустая папка — как раньше
 assert rules.slug('A/B: "C"?') == "A_B_C"
 
 # ---------- календарь (ICS с повторением) ----------
@@ -109,6 +113,6 @@ for n in ("mic", "system"):
 (work / "meta.json").write_text(json.dumps({"title": "Sync", "attendees": [], "titles": [], "project_rule": None, "start": "2026-01-01T10:00:00", "seconds": 90}), encoding="utf-8")
 final = process.process(work, cfg)
 assert (final / "audio.m4a").exists() and (final / "transcript.md").exists() and not (final / "mic.wav").exists() and not work.exists()
-assert final.parent == out_dir / "Alpha" / "Meetings", final  # проект выбран по словам разговора (3 совпадения)
+assert final.parent == out_dir / "_Inbox" / "Meetings" / "Alpha", final  # проект выбран по словам разговора (3 совпадения)
 assert not (final / "protocol.md").exists()
 print("test_all OK")

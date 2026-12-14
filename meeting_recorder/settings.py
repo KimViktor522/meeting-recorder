@@ -10,7 +10,7 @@ from ctypes import wintypes
 APP = "MeetingRecorder"
 
 PRESETS = {  # провайдер -> (base_url, модель по умолчанию)
-    "zai": ("https://api.z.ai/api/paas/v4", "glm-4.6"),
+    "zai": ("https://api.z.ai/api/paas/v4", "glm-5.3-flash"),
     "openai": ("https://api.openai.com/v1", "gpt-4o-mini"),
     "openrouter": ("https://openrouter.ai/api/v1", "openai/gpt-4o-mini"),
     "ollama": ("http://localhost:11434/v1", "llama3.1"),
@@ -20,13 +20,19 @@ PRESETS = {  # провайдер -> (base_url, модель по умолчан
     "none": ("", ""),
 }
 
+# провайдер -> предлагаемые модели (поле остаётся редактируемым: можно вписать любую)
+PROVIDER_MODELS = {
+    "zai": ["glm-5.3-flash", "glm-4.6", "glm-4.5-air", "glm-4.5-flash"],
+}
+
 DEFAULTS = {
     "version": 1,
     "language": "auto",  # auto | ru | en
     "first_run_done": False,
     "output_dir": "",  # пусто = Документы\MeetingRecorder
-    "services": ["Telemost", "Телемост", "Zoom", "Google Meet", "Microsoft Teams", "Bitrix24", "Битрикс", "Skype", "Discord"],
-    "ignore_mic_apps": ["python", "vosk", "voice_typing"],
+    "services": ["Telemost", "Телемост", "Zoom", "Google Meet", "Microsoft Teams", "Bitrix24", "Битрикс", "Skype", "Discord", "3CX", "Контур Толк", "Толк", "ktalk",
+                 "Встреча", "Созвон", "meeting"],  # «Встреча» — заголовок окна встречи Контур.Толк («Встреча - 40 минут»)
+    "ignore_mic_apps": ["python", "vosk", "voice_typing", "hex"],  # hex — диктовка: держит микрофон постоянно
     "rules": [],  # {"name","match":[..],"action":"record|skip","project":""}
     "projects": [],  # {"name","path":"","keywords":[..]}
     "default_action": "ask",  # ask | record | skip — для встреч без правила
@@ -34,12 +40,14 @@ DEFAULTS = {
     "default_on_timeout": "record",
     "min_record_seconds": 60,
     "mic_release_grace_seconds": 25,
-    "calendar": {"enabled": False, "ics_url_enc": ""},
+    "calendar": {"enabled": False, "ics_url_enc": "", "g_client_id": "", "g_secret_enc": "", "g_refresh_enc": ""},
     "whisper": {"model": "small", "language": "auto"},
     "greeting": {"enabled": False, "fallback_min": 3, "model": "base",
                  "phrases": ["добрый день", "добрый вечер", "доброе утро", "здравствуйте", "здравствуй", "привет", "всем привет",
                              "приветствую", "good morning", "good afternoon", "good evening", "hello everyone", "hi everyone"]},
     "protocol": {"provider": "none", "base_url": "", "model": "", "api_key_enc": "", "prompt": ""},
+    "tasks": {"enabled": False, "mode": "review", "my_names": [], "include_unassigned": False,
+              "list_title": "", "g_client_id": "", "g_secret_enc": "", "g_refresh_enc": ""},
 }
 
 

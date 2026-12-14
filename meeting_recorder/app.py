@@ -12,18 +12,45 @@ import sys
 import threading
 import time
 import winreg
+from typing import TYPE_CHECKING
 
 from . import about, capture, greeting, ics, importer, process, rules, settings
 from .i18n import tr
 
+if TYPE_CHECKING:
+    from .ui import UI
+
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+MUTEX_NAME = "Local\\MeetingRecorderSingleInstance"
+ACTIVATE_EVENT = "Local\\MeetingRecorderActivate"
 POLL = 3  # секунды
 DEVICE_CHECK_EVERY = 5  # тиков (≈15 с): создание PortAudio дороже обычного опроса
+TRACK_CHECK_EVERY = 4  # тиков (≈12 с): дооткрытие loopback-треков (выход сменился/наушники подключили позже); смещено, чтобы не совпадать с DEVICE_CHECK
+
+
+_log_lock_fd = None
 
 
 def log(msg):
-    with open(settings.data_dir() / "recorder.log", "a", encoding="utf-8") as f:
-        f.write(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {msg}\n")
+    """Запись в recorder.log. Блокировка-файл обязательна: _O_APPEND в CRT не атомарен,
+    а лог пишут и главный процесс, и запускающий ярлык — без лока строки затирают друг друга."""
+    global _log_lock_fd
+    import msvcrt
+
+    line = f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {msg}\n".encode("utf-8")
+    if _log_lock_fd is None:
+        _log_lock_fd = os.open(settings.data_dir() / "recorder.log.lock",
+                               os.O_WRONLY | os.O_CREAT | os.O_BINARY)
+    msvcrt.locking(_log_lock_fd, msvcrt.LK_LOCK, 1)  # до ~10 с ждём чужую запись
+    try:
+        fd = os.open(settings.data_dir() / "recorder.log",
+                     os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_BINARY)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    finally:
+        msvcrt.locking(_log_lock_fd, msvcrt.LK_UNLCK, 1)
 
 
 def launch_cmd(*args):
@@ -59,10 +86,13 @@ class App:
         self.cfg = settings.load()
         self.session = None
         self.paused = self.stopping = self.skipped = False
+        self.skip_deadline = 0.0
+        self.ask_open = False        # открыт ли сейчас запрос «Записать?»
+        self.asked = {}              # идентификатор звонка -> решение (record/skip/ask)
         self.last_active = 0.0
         self.icon = None
         self.state = ("idle", "")
-        self.ui = None
+        self.ui: "UI | None" = None
         self.log = log
         self.events = collections.deque(maxlen=60)  # (время, текст) для окна диагностики
         self.active_warns = set()
@@ -128,10 +158,10 @@ class App:
         return s.levels() if s else None
 
     # ---- запись ----
-    def start(self, meta, manual=False, call_key=None):
+    def start(self, meta, manual=False, call_key=None, call_exe=None):
         folder = process.work_root() / f"{dt.datetime.now():%Y-%m-%d_%H-%M}_{rules.slug(meta['title'])}"
         try:
-            self.session = capture.Session(folder, meta, manual=manual)
+            self.session = capture.Session(folder, meta, manual=manual, call_exe=call_exe)
         except Exception as e:
             self.event(f"не удалось начать запись: {e!r}")
             self.session = None
@@ -139,10 +169,12 @@ class App:
             self.skipped = not manual  # автозапуск не повторяем каждые 3 с: ждём конца этого звонка
             return False
         self.session.call_key = call_key
+        self.session.call_exe = call_exe
         self.last_active = time.monotonic()
         self.active_warns, self.dev_flag = set(), False
         self.set_status("rec", meta["title"])
-        self.event(f"START {folder.name} rule={meta['rule']!r} action={meta['action']}")
+        self.event(f"START {folder.name} rule={meta['rule']!r} action={meta['action']}"
+                   + (f" output={self.session.output_endpoint!r}" if getattr(self.session, "output_endpoint", None) else ""))
         return True
 
     def finish(self, discard=False, reason=""):
@@ -175,21 +207,34 @@ class App:
         if self.session:
             self.finish(reason="manual stop")
 
-    def decide_and_start(self, call_key, titles):
+    @staticmethod
+    def call_identity(call_key, titles, call_exe=None):
+        """Ключ звонка: приложение + набор его окон. Один и тот же звонок — один ключ."""
+        ident = (call_exe or call_key or "").lower()
+        return (ident, tuple(sorted(set(titles or ()))))
+
+    def decide_and_start(self, call_key, titles, call_exe=None, ident=None):
         ev = ics.event_now(self.cfg)
         title = (ev or {}).get("title") or (titles[0] if titles else "Meeting")
         text = " ".join([title] + (ev or {}).get("attendees", []) + titles)
         action, rule, project = rules.decide(text, self.cfg)
         self.event(f"CALL app={call_key} titles={titles} event={title!r} -> {action} {rule!r}")
+        if ident is None:
+            ident = self.call_identity(call_key, titles, call_exe)
         if action == "skip":
             self.skipped = True
+            self.asked[ident] = "skip"
             return
         meta = {"title": title, "attendees": (ev or {}).get("attendees", []), "titles": titles, "rule": rule, "action": action,
                 "project_rule": project, "start": dt.datetime.now().isoformat(timespec="seconds")}
-        if self.start(meta, call_key=call_key):
+        if self.start(meta, call_key=call_key, call_exe=call_exe):
+            self.session.call_identity = ident
+            self.asked[ident] = action
             if cfg_g(self.cfg)["enabled"]:
                 self.arm_greeting(self.session)
             if action == "ask":
+                # Один вопрос на звонок: пока окно запроса открыто, повторно не спрашиваем.
+                self.ask_open = True
                 session = self.session
                 self.ui.ask(title, lambda choice: self.answer(session, choice))
 
@@ -213,14 +258,30 @@ class App:
 
     def answer(self, session, choice):
         self.event(f"ANSWER {choice}")
-        if choice == "skip" and self.session is session and session is not None:
+        self.ask_open = False
+        if self.session is not session or session is None:
+            return
+        if choice == "skip":
             self.skipped = True
+            self.skip_deadline = time.monotonic() + 600  # 10 минут на этот же звонок не переспрашиваем
             self.finish(discard=True, reason="user choice")
+        else:
+            # Явный ответ «Записать» — запись становится постоянной сразу:
+            # ожидание приветствия отменяется, файл не будет выброшен как «no greeting».
+            self.activate(session, "user answer")
+            self.skip_deadline = 0.0
 
     def check_health(self):
         """Предупреждения во время записи: тишина, остановка потока, смена устройства. Каждое срабатывает один раз за эпизод."""
         if self.tick % DEVICE_CHECK_EVERY == 0:
             self.dev_flag = "device_changed" in self.session.check(devices=True)
+        if self.tick % TRACK_CHECK_EVERY == 2:
+            # Дооткрыть системные треки: приложение звонка может играть в выход, которого
+            # не было на старте (или наушники подключили после начала записи).
+            try:
+                self.session.ensure_system_tracks(self.session.call_exe)
+            except Exception as e:
+                self.log(f"ensure_system_tracks: {e!r}")
         codes = set(self.session.check()) | ({"device_changed"} if self.dev_flag else set())
         for code in codes - self.active_warns:
             self.warn(code)
@@ -240,19 +301,37 @@ class App:
                     if not s.pending:
                         self.check_health()
                     if not s.manual:  # ручная запись останавливается только кнопкой
-                        if any(k == s.call_key for k, _ in snap["users"]):
+                        # живой = держатель микрофона — приложение звонка, ИЛИ сигнал на микрофоне
+                        # при открытом окне сервиса (окно закрылось — звонок кончился, диктовка hex не продлевает)
+                        alive = capture.call_alive(cfg, snap, s.call_exe)
+                        if alive:
                             self.last_active = now
                         elif now - self.last_active > cfg["mic_release_grace_seconds"]:
                             self.finish()
-                elif self.skipped:
-                    self.skipped = bool(snap["users"])  # приложение отпустило микрофон — готовы к следующей встрече
                 elif snap["call"] and not self.paused:
-                    streak += 1
-                    if streak >= 2:  # звонок держится >= 2 опросов подряд
+                    ident = self.call_identity(snap["call"][0], snap["call"][1], snap.get("call_exe"))
+                    # звонок живой, пока держатель микрофона — приложение звонка,
+                    # ИЛИ сигнал на микрофоне при открытом окне сервиса
+                    alive = capture.call_alive(cfg, snap, snap.get("call_exe"))
+                    if not alive:
+                        # микрофон отпущен — звонок окончен: забываем решение, чтобы следующий
+                        # звонок (даже с тем же заголовком окна) снова можно было спросить
+                        self.asked.pop(ident, None)
+                        if self.skipped and time.monotonic() > self.skip_deadline:
+                            self.skipped = False
+                    if self.skipped and not alive:
+                        self.skipped = False
+                    if alive and not self.skipped and ident not in self.asked:
+                        streak += 1
+                        if streak >= 2:  # звонок держится >= 2 опросов подряд
+                            streak = 0
+                            self.decide_and_start(*snap["call"], call_exe=snap.get("call_exe"), ident=ident)
+                    else:
                         streak = 0
-                        self.decide_and_start(*snap["call"])
                 else:
                     streak = 0
+                    if not snap["call"]:
+                        self.asked.clear()
             except Exception as e:
                 log(f"loop error: {e!r}")
             time.sleep(POLL)
@@ -282,13 +361,40 @@ class App:
         self.stopping = True
         self.icon.stop()
 
+    def show_already_running(self, *_):
+        """Клик по ярлыку при уже запущенном приложении: открыть статус и уведомить."""
+        ui = self.ui
+        if ui:
+            ui.open_diag()
+        try:
+            if self.icon:
+                self.icon.notify(self.t("already_running"), about.APP_NAME)
+        except Exception:
+            pass
+
+    def watch_activation(self):
+        """Ждёт сигнал второго запуска (Named Event) и показывает статус. Локальный сервис ярлыка."""
+        k = ctypes.windll.kernel32
+        k.CreateEventW.restype = ctypes.c_void_p
+        ev = k.CreateEventW(None, False, False, ACTIVATE_EVENT)  # auto-reset
+        if not ev:
+            log(f"activation watcher not created: {k.GetLastError()}")
+            return
+        while not self.stopping:
+            if k.WaitForSingleObject(ev, 2000) == 0:  # WAIT_OBJECT_0
+                log("ACTIVATE (second launch)")
+                self.ui.ready.wait(30)  # сигнал мог прийти, пока окно ещё поднимается
+                ui = self.ui
+                if ui:
+                    ui.post(self.show_already_running)
+
     def run(self):
         import pystray
         from .ui import UI
         P = pystray
         menu = P.Menu(
-            P.MenuItem(lambda _: self.t("tray_settings"), lambda *_: self.ui.open_settings(), default=True),
-            P.MenuItem(lambda _: self.t("tray_diag"), lambda *_: self.ui.open_diag()),
+            P.MenuItem(lambda _: self.t("tray_settings"), lambda *_: self.ui.open_settings()),
+            P.MenuItem(lambda _: self.t("tray_diag"), lambda *_: self.ui.open_diag(), default=True),
             P.MenuItem(lambda _: self.t("tray_import"), lambda *_: self.ui.open_import()),
             P.Menu.SEPARATOR,
             P.MenuItem(lambda _: self.t("tray_start"), self.start_manual, visible=lambda _: self.session is None),
@@ -301,6 +407,7 @@ class App:
             P.Menu.SEPARATOR,
             P.MenuItem(lambda _: self.t("tray_quit"), self.quit))
         self.ui = UI(self)
+        threading.Thread(target=self.watch_activation, daemon=True).start()
         self.ui.start()
         self.ui.ready.wait()
         self.icon = P.Icon(about.APP_NAME, make_icon("#777777"), about.APP_NAME, menu)
@@ -324,9 +431,24 @@ def single_instance():
     """Один экземпляр на пользователя (именованный mutex). Возвращает False, если уже запущено."""
     k = ctypes.windll.kernel32
     k.CreateMutexW.restype = ctypes.c_void_p
-    handle = k.CreateMutexW(None, False, "Local\\MeetingRecorderSingleInstance")
+    handle = k.CreateMutexW(None, False, MUTEX_NAME)
     single_instance.handle = handle  # держим до конца процесса
     return k.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+
+
+def signal_running():
+    """Сигнал уже запущенному экземпляру: покажи себя (окно статуса + уведомление).
+
+    Возвращает False, если запущенная версия сигнал не ждёт (сборка старше 1.2.1).
+    """
+    k = ctypes.windll.kernel32
+    k.OpenEventW.restype = ctypes.c_void_p
+    ev = k.OpenEventW(0x0002, False, ACTIVATE_EVENT)  # EVENT_MODIFY_STATE
+    if not ev:
+        return False
+    k.SetEvent(ev)
+    k.CloseHandle(ev)
+    return True
 
 
 def cli_import(argv):
@@ -365,6 +487,11 @@ def main(argv=None):
     elif argv[:1] == ["--diagnose"]:
         cli_diagnose()
     else:
-        if not single_instance():
-            return
-        App().run()
+        if single_instance():
+            App().run()
+        elif signal_running():
+            log("second launch: activate signal sent")
+        else:  # запущена сборка старше 1.2.1 — сигнал не понимает, объясняем молчание сами
+            log("second launch: running instance is an old build, showing a message")
+            ctypes.windll.user32.MessageBoxW(0, tr(settings.ui_language(settings.load()))("already_running"),
+                                             about.APP_NAME, 0x40)

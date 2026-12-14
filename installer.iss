@@ -1,6 +1,6 @@
 ; Inno Setup 6 script. Build: iscc installer.iss (see build.ps1)
 #define AppName "Meeting Recorder"
-#define AppVersion "1.2.0"
+#define AppVersion "1.3.1"
 #ifndef DistDir
   #define DistDir "dist"
 #endif

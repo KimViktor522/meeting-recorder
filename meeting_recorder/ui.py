@@ -1,5 +1,6 @@
 """Интерфейс на tkinter: окно настроек, запрос «Записать?», приветствие. Весь tk живёт в одном потоке (UI)."""
 import copy
+import json
 import os
 import queue
 import threading
@@ -7,12 +8,79 @@ import tkinter as tk
 import webbrowser
 from tkinter import filedialog, messagebox, ttk
 
-from . import about, ics, llm, models, settings
+from . import about, ics, llm, models, settings, tasks
 from .i18n import tr
 
 
 def csv(text):
     return [x.strip() for x in text.split(",") if x.strip()]
+
+
+def attach_edit_menu(widget, t):
+    """Надёжная вставка в поле ввода: контекстное меню по правой кнопке и явные биндинги
+    Ctrl+V/Ctrl+A — в некоторых сборках Tk на Windows штатные биндинги Entry теряются.
+    Работает и для ttk.Combobox (биндинги вешаются на вложенный Entry). Возвращает widget."""
+    target = widget
+    if isinstance(widget, ttk.Combobox):
+        kids = [k for k in widget.winfo_children() if isinstance(k, ttk.Entry)]
+        target = kids[0] if kids else widget
+    menu = tk.Menu(widget, tearoff=0)
+    widget._edit_menu = menu
+
+    def paste(_=None):
+        try:
+            text = widget.clipboard_get()
+        except tk.TclError:
+            return "break"
+        try:
+            widget.delete("sel.first", "sel.last")
+        except tk.TclError:
+            pass
+        widget.insert("insert", text)
+        widget.icursor("end")
+        return "break"  # не пускаем штатный обработчик, иначе текст вставится дважды
+
+    def copy(_=None):
+        try:
+            sel = widget.get("sel.first", "sel.last")
+        except tk.TclError:
+            return "break"
+        widget.clipboard_clear()
+        widget.clipboard_append(sel)
+        return "break"
+
+    def select_all(_=None):
+        widget.select_range(0, "end")
+        widget.icursor("end")
+        return "break"
+
+    def popup(e):
+        menu.tk_popup(e.x_root, e.y_root)
+        return "break"
+
+    menu.add_command(label=t("ctx_paste"), command=paste)
+    menu.add_command(label=t("ctx_copy"), command=copy)
+    menu.add_command(label=t("ctx_select_all"), command=select_all)
+    target.bind("<<Paste>>", paste, add=True)
+    target.bind("<Button-3>", popup, add=True)
+
+    _CTRL_BY_KEYSYM = {"v": paste, "c": copy, "a": select_all}
+    _CTRL_BY_CHAR = {"м": paste, "с": copy, "ф": select_all}  # те же клавиши в русской раскладке
+    _CTRL_BY_VK = {86: paste, 67: copy, 65: select_all}  # VK_V/VK_C/VK_A: одинаков при любой раскладке
+
+    def ctrl_key(ev):
+        # В русской раскладке Windows физический Ctrl+V приходит с кириллическим keysym («м»),
+        # и штатные биндинги Entry (<Control-v>) на нём не срабатывают — вставка «не работает».
+        # Поэтому ловим Ctrl-комбинации по keysym/символу/VK-коду, а не по латинскому keysym.
+        if not ev.state & 0x0004:  # ControlMask
+            return None
+        fn = (_CTRL_BY_KEYSYM.get((ev.keysym or "").lower())
+              or _CTRL_BY_CHAR.get((ev.char or "").lower())
+              or _CTRL_BY_VK.get(ev.keycode))
+        return fn() if fn else None
+
+    target.bind("<Control-KeyPress>", ctrl_key, add=True)
+    return widget
 
 
 class UI(threading.Thread):
@@ -158,7 +226,9 @@ def form_dialog(parent, title, fields, initial, t):
             cb.grid(row=i, column=1, padx=10, pady=5, sticky="we")
             vars_[key] = (cb, kind, opts)
         else:
-            ttk.Entry(win, textvariable=v, width=40).grid(row=i, column=1, padx=10, pady=5, sticky="we")
+            e = ttk.Entry(win, textvariable=v, width=40)
+            attach_edit_menu(e, t)
+            e.grid(row=i, column=1, padx=10, pady=5, sticky="we")
             if kind == "path":
                 ttk.Button(win, text=t("browse"), command=lambda v=v: v.set(filedialog.askdirectory(parent=win) or v.get())).grid(row=i, column=2, padx=(0, 10))
     result = {}
@@ -247,17 +317,17 @@ class SettingsWindow:
         self.win = tk.Toplevel(ui.root)
         self.win.title(f"{about.APP_NAME} — {t('title')}")
         self.win.geometry("760x600")
+        bar = ttk.Frame(self.win)
+        bar.pack(fill="x", side="bottom", padx=8, pady=(0, 8))  # панель кнопок первой: высокая вкладка не должна её вытеснить
         self.nb = ttk.Notebook(self.win)
         self.nb.pack(fill="both", expand=True, padx=8, pady=8)
         for build, key in ((self.tab_general, "tab_general"), (self.tab_rules, "tab_rules"), (self.tab_projects, "tab_projects"),
                            (self.tab_greeting, "tab_greeting"), (self.tab_calendar, "tab_calendar"), (self.tab_recog, "tab_recog"), (self.tab_protocol, "tab_protocol"),
-                           (self.tab_about, "tab_about")):
+                           (self.tab_tasks, "tab_tasks"), (self.tab_about, "tab_about")):
             frame = ttk.Frame(self.nb, padding=12)
             self.nb.add(frame, text=t(key))
             build(frame)
         self.nb.select(tab)
-        bar = ttk.Frame(self.win)
-        bar.pack(fill="x", padx=8, pady=(0, 8))
         self.msg = ttk.Label(bar, text="")
         self.msg.pack(side="left")
         ttk.Button(bar, text=t("cancel"), command=self.win.destroy).pack(side="right", padx=4)
@@ -282,7 +352,9 @@ class SettingsWindow:
         row = ttk.Frame(f)
         row.grid(row=1, column=1, sticky="we")
         row.columnconfigure(0, weight=1)
-        ttk.Entry(row, textvariable=self.out).grid(row=0, column=0, sticky="we")
+        e = ttk.Entry(row, textvariable=self.out)
+        attach_edit_menu(e, t)
+        e.grid(row=0, column=0, sticky="we")
         ttk.Button(row, text=t("browse"), command=lambda: self.out.set(filedialog.askdirectory(parent=self.win) or self.out.get())).grid(row=0, column=1, padx=4)
         ttk.Label(f, text=t("output_hint"), foreground="gray").grid(row=1, column=2, sticky="w", padx=6)
         ttk.Label(f, text=t("ask_timeout")).grid(row=3, column=0, sticky="w", pady=5)
@@ -290,9 +362,9 @@ class SettingsWindow:
         ttk.Label(f, text=t("min_seconds")).grid(row=5, column=0, sticky="w", pady=5)
         ttk.Spinbox(f, from_=0, to=3600, textvariable=self.min_s, width=8).grid(row=5, column=1, sticky="w")
         ttk.Label(f, text=t("services")).grid(row=6, column=0, columnspan=3, sticky="w", pady=(10, 0))
-        ttk.Entry(f, textvariable=self.services).grid(row=7, column=0, columnspan=3, sticky="we")
+        attach_edit_menu(ttk.Entry(f, textvariable=self.services), t).grid(row=7, column=0, columnspan=3, sticky="we")
         ttk.Label(f, text=t("ignore_apps")).grid(row=8, column=0, columnspan=3, sticky="w", pady=(10, 0))
-        ttk.Entry(f, textvariable=self.ignore).grid(row=9, column=0, columnspan=3, sticky="we")
+        attach_edit_menu(ttk.Entry(f, textvariable=self.ignore), t).grid(row=9, column=0, columnspan=3, sticky="we")
         ttk.Checkbutton(f, text=t("autostart"), variable=self.auto).grid(row=10, column=0, columnspan=3, sticky="w", pady=14)
 
     def _combo(self, f, row, label, options, current, label_widget=True):
@@ -355,7 +427,7 @@ class SettingsWindow:
         ttk.Checkbutton(f, text=t("greet_enable"), variable=self.g_on).grid(row=0, column=0, sticky="w")
         ttk.Label(f, text=t("greet_hint"), wraplength=680, justify="left", foreground="gray").grid(row=1, column=0, sticky="w", pady=8)
         ttk.Label(f, text=t("greet_phrases")).grid(row=2, column=0, sticky="w")
-        ttk.Entry(f, textvariable=self.g_phr).grid(row=3, column=0, sticky="we")
+        attach_edit_menu(ttk.Entry(f, textvariable=self.g_phr), t).grid(row=3, column=0, sticky="we")
         ttk.Label(f, text=t("greet_fallback")).grid(row=4, column=0, sticky="w", pady=(12, 2))
         ttk.Spinbox(f, from_=0, to=60, textvariable=self.g_fb, width=8).grid(row=5, column=0, sticky="w")
         ttk.Label(f, text=t("greet_model")).grid(row=6, column=0, sticky="w", pady=(12, 2))
@@ -369,19 +441,36 @@ class SettingsWindow:
         self.cal_url = tk.StringVar(value=settings.unprotect(c.get("ics_url_enc", "")))
         ttk.Checkbutton(f, text=t("cal_enable"), variable=self.cal_on).grid(row=0, column=0, sticky="w")
         ttk.Label(f, text=t("cal_url")).grid(row=1, column=0, sticky="w", pady=(12, 2))
-        ttk.Entry(f, textvariable=self.cal_url, show="•").grid(row=2, column=0, sticky="we")
-        ttk.Label(f, text=t("cal_help"), wraplength=680, justify="left", foreground="gray").grid(row=3, column=0, sticky="w", pady=10)
-        ttk.Button(f, text=t("test"), command=self.test_calendar).grid(row=4, column=0, sticky="w")
+        self.cal_txt = tk.Text(f, height=4, width=80)
+        self.cal_txt.insert("1.0", "\n".join(self.cal_url.get().split()))
+        self.cal_txt.grid(row=2, column=0, sticky="we")
+        ttk.Label(f, text=t("cal_help"), wraplength=680, justify="left", foreground="gray").grid(row=3, column=0, sticky="w", pady=6)
+        ttk.Label(f, text=t("cal_google")).grid(row=4, column=0, sticky="w", pady=(6, 2))
+        g = ttk.Frame(f)
+        g.grid(row=5, column=0, sticky="we")
+        g.columnconfigure(1, weight=1)
+        self.g_id = tk.StringVar(value=c.get("g_client_id", ""))
+        self.g_sec = tk.StringVar(value=settings.unprotect(c.get("g_secret_enc", "")))
+        self.g_ref = tk.StringVar(value=settings.unprotect(c.get("g_refresh_enc", "")))
+        for i, (lbl, var, hide) in enumerate([("Client ID", self.g_id, ""), ("Client secret", self.g_sec, "•"), ("Refresh token", self.g_ref, "•")]):
+            ttk.Label(g, text=lbl).grid(row=i, column=0, sticky="w", padx=(0, 8))
+            attach_edit_menu(ttk.Entry(g, textvariable=var, show=hide), t).grid(row=i, column=1, sticky="we", pady=1)
+        ttk.Button(f, text=t("test"), command=self.test_calendar).grid(row=6, column=0, sticky="w", pady=(8, 0))
         self.cal_msg = ttk.Label(f, text="", wraplength=680, justify="left")
-        self.cal_msg.grid(row=5, column=0, sticky="w", pady=8)
+        self.cal_msg.grid(row=7, column=0, sticky="w", pady=8)
 
     def test_calendar(self):
-        t, url = self.t, self.cal_url.get().strip()
+        t = self.t
+        urls = self.cal_txt.get("1.0", "end").split()
+        gcfg = (self.g_id.get().strip(), self.g_sec.get().strip(), self.g_ref.get().strip())
         self.cal_msg.config(text=t("testing"))
 
         def work():
             try:
-                ev = ics.current_event(ics.fetch(url, ttl=0))
+                evs = [ics.current_event(ics.fetch(u, ttl=0)) for u in urls]
+                if all(gcfg):
+                    evs.append(ics.google_event(*gcfg))
+                ev = next((e for e in evs if e), None)
                 msg = t("cal_found", ev["title"]) if ev else t("cal_none")
             except Exception as e:
                 msg = f"{t('error')}: {str(e)[:250]}"
@@ -467,9 +556,17 @@ class SettingsWindow:
         self.p_url, self.p_model, self.p_key = tk.StringVar(value=p["base_url"]), tk.StringVar(value=p["model"]), tk.StringVar()
         self.key_stored = settings.unprotect(p.get("api_key_enc", ""))
         self.clear_key = False
-        for r, (label, var, show) in enumerate(((t("base_url"), self.p_url, None), (t("model_name"), self.p_model, None), (t("api_key"), self.p_key, "•")), 1):
-            ttk.Label(f, text=label).grid(row=r, column=0, sticky="w", pady=5)
-            ttk.Entry(f, textvariable=var, show=show or "").grid(row=r, column=1, sticky="we")
+        ttk.Label(f, text=t("base_url")).grid(row=1, column=0, sticky="w", pady=5)
+        self.p_url_w = attach_edit_menu(ttk.Entry(f, textvariable=self.p_url), t)
+        self.p_url_w.grid(row=1, column=1, sticky="we")
+        ttk.Label(f, text=t("model_name")).grid(row=2, column=0, sticky="w", pady=5)
+        # state="normal": модель можно и выбрать из списка, и вписать руками
+        self.model_cb = ttk.Combobox(f, textvariable=self.p_model, state="normal", values=settings.PROVIDER_MODELS.get(p["provider"], []))
+        self.model_cb.grid(row=2, column=1, sticky="we")
+        attach_edit_menu(self.model_cb, t)
+        ttk.Label(f, text=t("api_key")).grid(row=3, column=0, sticky="w", pady=5)
+        self.p_key_w = attach_edit_menu(ttk.Entry(f, textvariable=self.p_key, show="•"), t)
+        self.p_key_w.grid(row=3, column=1, sticky="we")
         self.key_lbl = ttk.Label(f, text=t("key_saved") if self.key_stored else "", foreground="gray")
         self.key_lbl.grid(row=4, column=1, sticky="w")
         ttk.Button(f, text=t("key_clear"), command=self.drop_key).grid(row=4, column=2, padx=6)
@@ -486,9 +583,11 @@ class SettingsWindow:
         f.rowconfigure(8, weight=1)
 
     def on_provider(self, _=None):
-        url, model = settings.PRESETS.get(self._code(self.prov), ("", ""))
+        code = self._code(self.prov)
+        url, model = settings.PRESETS.get(code, ("", ""))
         self.p_url.set(url)
         self.p_model.set(model)
+        self.model_cb["values"] = settings.PROVIDER_MODELS.get(code, [])
 
     def drop_key(self):
         self.key_stored, self.clear_key = "", True
@@ -509,6 +608,167 @@ class SettingsWindow:
             self.ui.post(lambda: self.prot_msg.config(text=("✔ " if ok else "✖ ") + msg))
 
         threading.Thread(target=work, daemon=True).start()
+
+    # ---------- Задачи (Google Tasks) ----------
+    def tab_tasks(self, f):
+        t, c = self.t, self.cfg.setdefault("tasks", {})
+        f.columnconfigure(0, weight=1)
+        self.tsk_on = tk.BooleanVar(value=c.get("enabled", False))
+        ttk.Checkbutton(f, text=t("tasks_enable"), variable=self.tsk_on).grid(row=0, column=0, sticky="w")
+        self.tsk_mode = self._combo(f, 1, t("tasks_mode"), [("review", t("tasks_mode_review")), ("auto", t("tasks_mode_auto"))], c.get("mode", "review"))
+        ttk.Label(f, text=t("tasks_names")).grid(row=2, column=0, sticky="w", pady=(10, 0))
+        self.tsk_names = tk.StringVar(value=", ".join(c.get("my_names", [])))
+        attach_edit_menu(ttk.Entry(f, textvariable=self.tsk_names), t).grid(row=3, column=0, sticky="we")
+        ttk.Label(f, text=t("tasks_names_hint"), foreground="gray", wraplength=680, justify="left").grid(row=4, column=0, sticky="w")
+        self.tsk_un = tk.BooleanVar(value=c.get("include_unassigned", False))
+        ttk.Checkbutton(f, text=t("tasks_unassigned"), variable=self.tsk_un).grid(row=5, column=0, sticky="w", pady=(6, 0))
+        ttk.Label(f, text=t("tasks_list")).grid(row=6, column=0, sticky="w", pady=(10, 0))
+        rowl = ttk.Frame(f)
+        rowl.grid(row=7, column=0, sticky="we")
+        rowl.columnconfigure(0, weight=1)
+        self.tsk_list = tk.StringVar(value=c.get("list_title", ""))
+        attach_edit_menu(ttk.Entry(rowl, textvariable=self.tsk_list), t).grid(row=0, column=0, sticky="we")
+        ttk.Label(rowl, text=t("tasks_list_hint"), foreground="gray", wraplength=260, justify="left").grid(row=0, column=1, padx=(8, 0))
+        ttk.Label(f, text=t("tasks_google"), wraplength=680, justify="left").grid(row=8, column=0, sticky="w", pady=(10, 2))
+        g = ttk.Frame(f)
+        g.grid(row=9, column=0, sticky="we")
+        g.columnconfigure(1, weight=1)
+        self.tk_id = tk.StringVar(value=c.get("g_client_id", ""))
+        self.tk_sec = tk.StringVar(value=settings.unprotect(c.get("g_secret_enc", "")))
+        self.tk_ref = tk.StringVar(value=settings.unprotect(c.get("g_refresh_enc", "")))
+        for i, (lbl, var, hide) in enumerate([("Client ID", self.tk_id, ""), ("Client secret", self.tk_sec, "•"), ("Refresh token", self.tk_ref, "•")]):
+            ttk.Label(g, text=lbl).grid(row=i, column=0, sticky="w", padx=(0, 8))
+            attach_edit_menu(ttk.Entry(g, textvariable=var, show=hide), t).grid(row=i, column=1, sticky="we", pady=1)
+        rowt = ttk.Frame(f)
+        rowt.grid(row=10, column=0, sticky="w", pady=(8, 0))
+        ttk.Button(rowt, text=t("test"), command=self.test_tasks).pack(side="left")
+        self.tsk_msg = ttk.Label(rowt, text="", wraplength=520, justify="left")
+        self.tsk_msg.pack(side="left", padx=10)
+        rowp = ttk.Frame(f)
+        rowp.grid(row=11, column=0, sticky="we", pady=(12, 2))
+        ttk.Label(rowp, text=t("tasks_pending")).pack(side="left")
+        ttk.Button(rowp, text=t("tasks_refresh"), command=self.refresh_pending).pack(side="right", padx=(6, 0))
+        ttk.Button(rowp, text=t("tasks_skip"), command=self.skip_selected).pack(side="right", padx=(6, 0))
+        ttk.Button(rowp, text=t("tasks_create"), command=self.create_selected).pack(side="right")
+        self.ptree = ttk.Treeview(f, columns=("m", "k", "o", "d", "s"), show="headings", height=6, selectmode="extended")
+        for key, cid, wd in (("col_meeting", "m", 150), ("col_task", "k", 240), ("col_owner", "o", 90), ("col_due", "d", 70), ("status", "s", 120)):
+            self.ptree.heading(cid, text=t(key))
+            self.ptree.column(cid, width=wd)
+        self.ptree.grid(row=12, column=0, sticky="we")
+        self.ptree.bind("<Double-1>", self.edit_pending)
+        self.pend_msg = ttk.Label(f, text="", wraplength=680, justify="left")
+        self.pend_msg.grid(row=13, column=0, sticky="w")
+        self.pending = []  # (папка встречи, индекс в tasks_state.json, задача)
+        self.refresh_pending()
+
+    def _tasks_cfg(self):
+        """Секция «tasks» из текущих полей окна (без сохранения настроек)."""
+        return {"enabled": self.tsk_on.get(), "mode": self._code(self.tsk_mode), "my_names": csv(self.tsk_names.get()),
+                "include_unassigned": self.tsk_un.get(), "list_title": self.tsk_list.get().strip(),
+                "g_client_id": self.tk_id.get().strip(), "g_secret_enc": settings.protect(self.tk_sec.get().strip()),
+                "g_refresh_enc": settings.protect(self.tk_ref.get().strip())}
+
+    def test_tasks(self):
+        t, cfg = self.t, self._tasks_cfg()
+        if not (cfg["g_client_id"] and self.tk_sec.get().strip() and self.tk_ref.get().strip()):
+            self.tsk_msg.config(text=t("tasks_no_creds"))
+            return
+        self.tsk_msg.config(text=t("testing"))
+
+        def work():
+            try:
+                ls = tasks.lists(cfg)
+                msg = t("tasks_lists_found", ", ".join(l["title"] for l in ls)) if ls else t("tasks_no_lists")
+            except Exception as e:
+                msg = f"{t('error')}: {str(e)[:250]}"
+            self.ui.post(lambda: self.tsk_msg.config(text=msg))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def refresh_pending(self):
+        t = self.t
+        self.pending = []
+        for folder in tasks.pending_folders():
+            st = tasks.load_state(folder)
+            try:
+                meet = json.loads((folder / "meta.json").read_text(encoding="utf-8")).get("title", folder.name)
+            except Exception:
+                meet = folder.name
+            for n, it in enumerate(st["items"]):
+                if it.get("status") == "pending":
+                    self.pending.append((folder, n, it))
+        self.ptree.delete(*self.ptree.get_children())
+        for i, (folder, n, it) in enumerate(self.pending):
+            err = f" — {it['error']}" if it.get("error") else ""
+            self.ptree.insert("", "end", iid=str(i), values=(meet, it["title"], it.get("owner") or "—",
+                                                             tasks.parse_due(it.get("due")) or "—", t("tasks_status_pending") + err))
+        self.pend_msg.config(text=t("tasks_none") if not self.pending else "")
+
+    def _edit_item(self, fn):
+        """Для выбранных в таблице задач: fn(папка, состояние, индекс); уходит из очереди, если статус перестал быть pending."""
+        sel = self.ptree.selection()
+        changed = []
+        for i in sel:
+            folder, n, it = self.pending[int(i)]
+            st = tasks.load_state(folder)
+            if n < len(st["items"]) and st["items"][n].get("title") == it.get("title"):
+                fn(folder, st, n)
+                tasks.save_state(folder, st)
+                tasks.index_pending(folder, any(x.get("status") == "pending" for x in st["items"]))
+                changed.append(folder)
+        if changed:
+            self.refresh_pending()
+
+    def edit_pending(self, _=None):
+        """Двойной клик: поправить название и срок задачи до создания."""
+        sel = self.ptree.selection()
+        if not sel:
+            return
+        folder, n, it = self.pending[int(sel[0])]
+        r = form_dialog(self.win, self.t("tasks_pending"), [("title", self.t("col_task"), "text", None),
+                                                            ("due", self.t("col_due"), "text", None)], it, self.t)
+        if r and r.get("title", "").strip():
+            st = tasks.load_state(folder)
+            if n < len(st["items"]) and st["items"][n].get("title") == it.get("title"):
+                st["items"][n]["title"], st["items"][n]["due"] = r["title"].strip(), r["due"].strip()
+                tasks.save_state(folder, st)
+                tasks.index_pending(folder, any(x.get("status") == "pending" for x in st["items"]))
+                self.refresh_pending()
+
+    def create_selected(self):
+        t = self.t
+        sel = self.ptree.selection()
+        if not sel:
+            return
+        cfg = {"tasks": self._tasks_cfg()}
+        if not (cfg["tasks"]["g_client_id"] and self.tk_sec.get().strip() and self.tk_ref.get().strip()):
+            self.pend_msg.config(text=t("tasks_no_creds"))
+            return
+        groups = {}
+        for i in sel:
+            folder, n, _ = self.pending[int(i)]
+            groups.setdefault(str(folder), (folder, set()))[1].add(n)
+
+        def work():
+            ok = fail = 0
+            for folder, idx in groups.values():
+                st = tasks.load_state(folder)
+                lang = st.get("lang") or settings.ui_language(self.app.cfg)
+                o, fl = tasks.create_state(folder, st, cfg, lang, only=idx)
+                ok, fail = ok + o, fail + fl
+            self.ui.post(lambda: (self.pend_msg.config(text=t("tasks_done", ok, fail)), self.refresh_pending()))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def skip_selected(self):
+        count = [0]
+
+        def mark(folder, st, n):
+            st["items"][n]["status"] = "skipped"
+            count[0] += 1
+
+        self._edit_item(mark)
+        self.pend_msg.config(text=self.t("tasks_skipped", count[0]))
 
     # ---------- О программе ----------
     def tab_about(self, f):
@@ -532,13 +792,16 @@ class SettingsWindow:
         c["ask_timeout_sec"] = max(5, int(self.ask_s.get() or 30))
         c["min_record_seconds"] = max(0, int(self.min_s.get() or 0))
         c["services"], c["ignore_mic_apps"] = csv(self.services.get()), csv(self.ignore.get())
-        c["calendar"] = {"enabled": self.cal_on.get(), "ics_url_enc": settings.protect(self.cal_url.get().strip())}
+        c["calendar"] = {"enabled": self.cal_on.get(), "ics_url_enc": settings.protect("\n".join(self.cal_txt.get("1.0", "end").split())),
+                         "g_client_id": self.g_id.get().strip(), "g_secret_enc": settings.protect(self.g_sec.get().strip()),
+                         "g_refresh_enc": settings.protect(self.g_ref.get().strip())}
         c["greeting"] = {"enabled": self.g_on.get(), "phrases": csv(self.g_phr.get()), "fallback_min": max(0, int(self.g_fb.get() or 0)),
                          "model": self.g_model.get()}
         c["whisper"] = {"model": self.model.get(), "language": self._code(self.w_lang)}
         key = self.p_key.get().strip() or self.key_stored
         c["protocol"] = {"provider": self._code(self.prov), "base_url": self.p_url.get().strip(), "model": self.p_model.get().strip(),
                          "api_key_enc": settings.protect(key) if key else "", "prompt": self.prompt.get("1.0", "end").strip()}
+        c["tasks"] = self._tasks_cfg()
         c["first_run_done"] = True
         return c
 
@@ -582,6 +845,8 @@ class DiagWindow:
         self.stop_btn = ttk.Button(row, text=t("diag_stop"), command=self.app.stop_manual)
         self.stop_btn.pack(side="left", padx=(0, 6))
         ttk.Button(row, text=t("diag_snapshot"), command=self.snapshot).pack(side="left")
+        self.proc = ttk.Label(f, text="", foreground="#2a7de1", wraplength=600, justify="left")
+        self.proc.grid(row=6, column=0, columnspan=3, sticky="w", pady=(2, 0))
         ttk.Label(f, text=t("diag_events")).grid(row=5, column=0, sticky="w", pady=(8, 2))
         self.log = tk.Text(f, height=12, wrap="word", state="disabled")
         self.log.grid(row=7, column=0, columnspan=3, sticky="nsew")
@@ -606,6 +871,11 @@ class DiagWindow:
         self.status.config(text=t("diag_rec", s.meta["title"]) if s else t("diag_idle"))
         for key, val in zip(("diag_mic", "diag_system"), lv or (0, 0)):
             self.bars[key]["value"] = min(100, (val ** 0.5) * 100)  # корень: тихая речь тоже заметна
+        try:  # этап фоновой обработки пишет process.stage()
+            title, _, st = (settings.data_dir() / "stage.txt").read_text(encoding="utf-8").partition(chr(10))
+            self.proc.config(text=f"Обработка «{title}»: {st}")
+        except OSError:
+            self.proc.config(text="")
         self.start_btn.state(["disabled"] if s else ["!disabled"])
         self.stop_btn.state(["!disabled"] if s else ["disabled"])
         events = list(self.app.events)
@@ -640,11 +910,11 @@ class ImportDialog:
         for r, (label, var, types) in enumerate(((t("import_media"), self.media, mt),
                                                  (t("import_transcript"), self.trans, [("Transcript", "*.vtt *.srt *.txt *.md"), ("All", "*.*")])), 1):
             ttk.Label(f, text=label).grid(row=r, column=0, sticky="w", pady=4)
-            ttk.Entry(f, textvariable=var, width=46).grid(row=r, column=1, sticky="we", padx=6)
+            attach_edit_menu(ttk.Entry(f, textvariable=var, width=46), t).grid(row=r, column=1, sticky="we", padx=6)
             ttk.Button(f, text=t("browse"), command=lambda v=var, ty=types: self.pick(v, ty)).grid(row=r, column=2)
         for r, (label, var) in enumerate(((t("import_name"), self.title_v), (t("import_date"), self.date_v)), 3):
             ttk.Label(f, text=label).grid(row=r, column=0, sticky="w", pady=4)
-            ttk.Entry(f, textvariable=var).grid(row=r, column=1, sticky="we", padx=6)
+            attach_edit_menu(ttk.Entry(f, textvariable=var), t).grid(row=r, column=1, sticky="we", padx=6)
         ttk.Label(f, text=t("import_project")).grid(row=5, column=0, sticky="w", pady=4)
         names = [p["name"] for p in self.app.cfg["projects"]]
         self.proj = ttk.Combobox(f, state="readonly", values=[t("import_auto")] + names)
