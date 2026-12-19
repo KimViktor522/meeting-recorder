@@ -5,6 +5,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import time
 import types
 import wave
 
@@ -103,8 +104,9 @@ class FakePA:
 
 
 class FakeTrack2:
-    def __init__(self, pa, dev, path, sound_fn=None, fmt=None):
-        self.name, self.pa = dev["name"], pa
+    def __init__(self, pa, dev, path, sound_fn=None, fmt=None, lead_seconds=0.0):
+        self.name, self.pa, self.path = dev["name"], pa, path
+        self.lead_seconds = lead_seconds
 
 
 ALL_LOOPBACKS = [{"name": "Динамики (Realtek Audio)", "index": 0},
@@ -119,13 +121,16 @@ try:
     sys.modules["pyaudiowpatch"].paFloat32 = 1
     sys_folder = pathlib.Path(tempfile.mkdtemp(prefix="mr_ens_"))
     first = FakeTrack2(None, {"name": "Динамики (Realtek Audio)"}, "x")
-    sess = types.SimpleNamespace(folder=sys_folder, system_tracks=[first], tracks=[first], _extra_pa=[])
+    sess = types.SimpleNamespace(folder=sys_folder, system_tracks=[first], tracks=[first], _extra_pa=[],
+                                 _sys_files=1, started=time.monotonic() - 300)
     # гарнитура подключили после старта: есть трек только для Realtek
     new = capture.Session.ensure_system_tracks(sess, "teams.exe")
     assert new == ["Динамики (HS-220)"], new
     assert [t.name for t in sess.system_tracks] == ["Динамики (Realtek Audio)", "Динамики (HS-220)"]
     assert len(sess.tracks) == 2, "новый трек попадает в общий список (stop, stream_stopped, greeting)"
-    assert (sys_folder / "system2.wav").stem == "system2" or True  # имя файла — system2.wav
+    assert sess.system_tracks[1].path.name == "system2.wav", "файл дооткрытого трека — system2.wav"
+    assert sess.system_tracks[1].lead_seconds > 0, "дооткрытый посреди сессии трек выравнивается lead-нулями"
+    assert sess._sys_files == 2, sess._sys_files
     assert sess._extra_pa and not sess._extra_pa[0].terminated, "PyAudio дооткрытых треков живёт до stop"
     assert "loopback reopened" in (settings.data_dir() / "capture.log").read_text(encoding="utf-8")
     # повторный вызов: все выходы уже покрыты — ничего не открываем, PyAudio закрываем

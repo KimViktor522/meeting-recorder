@@ -45,7 +45,7 @@ DEFAULTS = {
     "greeting": {"enabled": False, "fallback_min": 3, "model": "base",
                  "phrases": ["добрый день", "добрый вечер", "доброе утро", "здравствуйте", "здравствуй", "привет", "всем привет",
                              "приветствую", "good morning", "good afternoon", "good evening", "hello everyone", "hi everyone"]},
-    "protocol": {"provider": "none", "base_url": "", "model": "", "api_key_enc": "", "prompt": ""},
+    "protocol": {"provider": "none", "base_url": "", "model": "", "api_key_enc": "", "prompt": "", "owner_name": "Виктор Ким"},
     "tasks": {"enabled": False, "mode": "review", "my_names": [], "include_unassigned": False,
               "list_title": "", "g_client_id": "", "g_secret_enc": "", "g_refresh_enc": ""},
 }

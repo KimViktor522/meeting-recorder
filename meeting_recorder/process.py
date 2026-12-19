@@ -17,6 +17,7 @@ SPEAKER = {"ru": {"mic": "Я", "system": "Собеседник"}, "en": {"mic": 
 PROMPTS = {
     "ru": """Ты помощник, составляющий протоколы встреч. Ниже транскрипт встречи (автоматическое распознавание, возможны ошибки в именах и терминах). Строки имеют вид «[мм:сс] Говорящий: текст».
 Составь протокол по-русски в Markdown СТРОГО с разделами:
+## Тема
 ## Участники
 ## Итоги
 ## Решения
@@ -24,10 +25,12 @@ PROMPTS = {
 (таблица: Задача | Ответственный | Срок | Источник; если не названо — «не указан»)
 ## Открытые вопросы
 Правила: ничего не выдумывай; если пункта нет — «нет»; сомнительное помечай «(уточнить)»; без вступления и заключения.
+«Тема» - заголовок встречи в 3-8 словах, о чём она была конкретно; одна строка, без таймкодов.
 ИСТОЧНИКИ: у каждого пункта в «Решения», «Задачи» и «Открытые вопросы» укажи время фрагмента транскрипта, из которого он взят, в формате [мм:сс] ровно как в начале строки транскрипта (одно-два времени). Не придумывай время и не округляй его.{timing_note}
 Дата: {date}. Название: {title}. Проект: {project}. Участники по календарю: {attendees}.""",
     "en": """You write meeting minutes. Below is a meeting transcript (automatic speech recognition, names and terms may be wrong). Lines look like "[mm:ss] Speaker: text".
 Write the minutes in English in Markdown with EXACTLY these sections:
+## Topic
 ## Participants
 ## Summary
 ## Decisions
@@ -35,10 +38,17 @@ Write the minutes in English in Markdown with EXACTLY these sections:
 (table: Task | Owner | Due | Source; if not stated - "not specified")
 ## Open questions
 Rules: do not invent anything; if a section is empty write "none"; mark doubtful items "(to confirm)"; no introduction or conclusion.
+"Topic" is a 3-8 word title of what the meeting was actually about; one line, no timestamps.
 SOURCES: for every item under Decisions, Action items and Open questions give the time of the transcript fragment it comes from, as [mm:ss] exactly as at the start of the transcript line (one or two times). Never invent or round times.{timing_note}
 Date: {date}. Title: {title}. Project: {project}. Calendar attendees: {attendees}.""",
 }
 NO_TIMES = {"ru": "\nВ этом транскрипте НЕТ таймкодов: ссылки [мм:сс] не ставь.", "en": "\nThis transcript has NO timestamps: do not add [mm:ss] references."}
+OWNER_NOTE = {  # добавляется к любому промту (дефолтному и своему), если задан owner_name
+    "ru": "\nУчастник, говорящий с точки записи (в транскрипте он «Я» или первый спикер) - это владелец записи {owner_name}. "
+          "В разделе «Участники» и в таблице «Задачи» (колонка «Ответственный») подписывай его полным именем, а не «Я».",
+    "en": "\nThe participant speaking from the recording's point of view (\"Me\" or the first speaker in the transcript) is the recording owner {owner_name}. "
+          "In the Participants section and the Action items table (Owner column), use this full name instead of \"Me\".",
+}
 LABELS = {"ru": ("Протокол", "Проект не определён автоматически. Предложение: **{}**. Перенесите папку вручную.", "транскрипт", "аудио", "не определён",
                  "нет источника", "Проверка источников: подтверждено ссылок — {}, снято несуществующих — {}, пунктов без источника — {}."),
           "en": ("Minutes", "Project was not detected. Suggestion: **{}**. Move the folder manually.", "transcript", "audio", "not detected",
@@ -218,9 +228,12 @@ def write_protocol(d, cfg, lang):
     times = transcript_times(md)
     L = LABELS[lang]
     instruction = cfg["protocol"].get("prompt") or PROMPTS[lang]
-    values = {"date": meta["start"][:10], "title": meta["title"], "project": meta.get("project") or L[4],
+    owner = (cfg["protocol"].get("owner_name") or "").strip()
+    if owner:
+        instruction += OWNER_NOTE[lang].format(owner_name=owner)
+    values = {"date": (meta["start"] or "")[:16].replace("T", " "), "title": meta["title"], "project": meta.get("project") or L[4],
               "attendees": ", ".join(a.strip() for a in meta.get("attendees", [])) or "-",
-              "timing_note": "" if times else NO_TIMES[lang]}
+              "owner_name": owner, "timing_note": "" if times else NO_TIMES[lang]}
     for k, v in values.items():  # replace, не format: в пользовательском шаблоне могут быть другие фигурные скобки
         instruction = instruction.replace("{" + k + "}", v)
     body = llm.complete(cfg, instruction, md)
@@ -253,7 +266,8 @@ def process(work, cfg):
         project, hint2 = rules.pick_project(ctx + " " + md, cfg, min_hits=3)  # содержание — только при явном перевесе
         hint = hint or hint2
     meta.update(project=project, hint=hint)
-    base = rules.meetings_root(project, cfg) / f"{meta['start'][:10]}_{rules.slug(meta['title'])}"
+    when = (meta.get("start") or "")[:16].replace("T", "_").replace(":", "-")  # дата и время старта записи
+    base = rules.meetings_root(project, cfg) / f"{when}_{rules.slug(meta['title'])}"
     final, n = base, 1
     while final.exists():
         n += 1

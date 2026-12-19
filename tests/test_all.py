@@ -112,6 +112,7 @@ for n in ("mic", "system"):
         w.setnchannels(2), w.setsampwidth(2), w.setframerate(44100), w.writeframes(b"\x00\x00" * 2 * 44100)
 (work / "meta.json").write_text(json.dumps({"title": "Sync", "attendees": [], "titles": [], "project_rule": None, "start": "2026-01-01T10:00:00", "seconds": 90}), encoding="utf-8")
 final = process.process(work, cfg)
+assert final.name == "2026-01-01_10-00_Sync", final  # дата и время старта в имени папки
 assert (final / "audio.m4a").exists() and (final / "transcript.md").exists() and not (final / "mic.wav").exists() and not work.exists()
 assert final.parent == out_dir / "_Inbox" / "Meetings" / "Alpha", final  # проект выбран по словам разговора (3 совпадения)
 assert not (final / "protocol.md").exists()

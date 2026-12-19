@@ -371,8 +371,16 @@ def _exe_of_hwnd(hwnd):
         k.CloseHandle(wintypes.HANDLE(h))
 
 
+def is_own_window(exe):
+    """Окно самого приложения? Его заголовки («Meeting Recorder — Настройки») содержат
+    «meeting» из «Сервисов звонков», и при сигнале на микрофоне звонок приписывался
+    собственному окну настроек (recorder.log 14.12.2026 19:03)."""
+    return bool(exe) and os.path.normcase(exe) == os.path.normcase(sys.executable)
+
+
 def windows_with_exe():
-    """Видимые окна с заголовком: [(заголовок, путь к exe процесса окна)]."""
+    """Видимые окна с заголовком: [(заголовок, путь к exe процесса окна)].
+    Окна самого приложения исключены (см. is_own_window)."""
     user32, out = ctypes.windll.user32, []
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -382,9 +390,10 @@ def windows_with_exe():
             if n:
                 buf = ctypes.create_unicode_buffer(n + 1)
                 user32.GetWindowTextW(hwnd, buf, n + 1)
-                out.append((buf.value, _exe_of_hwnd(hwnd)))
+                exe = _exe_of_hwnd(hwnd)
+                if not is_own_window(exe):
+                    out.append((buf.value, exe))
         return True
-
     user32.EnumWindows(cb, 0)
     return out
 
@@ -406,21 +415,29 @@ def same_app(key, key_path, exe):
 NOISE_TITLE_MARKERS = ("установ", "обновлен", "новых сообщени", "новое сообщени",
                        "updat", "setup", "install", "проводник", "панель задач")
 
+# Открытые материалы встречи (имя файла с «встреча» в заголовке окна документа) — не звонок.
+_DOC_EXT_RE = re.compile(r"\.(md|txt|pdf|rtf|pptx?|docx?|xlsx?|one|ipynb)(?![\w.])", re.IGNORECASE)
+
 
 def is_noise_title(title):
-    """Служебное окно (установщик, уведомление) — не признак звонка."""
+    """Служебное окно (установщик, уведомление, файл материалов) — не признак звонка."""
     low = (title or "").lower()
-    return any(m in low for m in NOISE_TITLE_MARKERS)
+    return any(m in low for m in NOISE_TITLE_MARKERS) or bool(_DOC_EXT_RE.search(low))
 
 
-def match_call(users, windows, services):
+def match_call(users, windows, services, signal=False):
     """Чистая логика: (ключ приложения, [заголовки]) для звонка либо None.
     Нужны одновременно: приложение держит микрофон И его же окно содержит название сервиса.
-    Служебные окна (установщик, уведомления) отбрасываются."""
+    Служебные окна (установщик, уведомления) отбрасываются. Если держатель - браузер, его
+    вкладка считается окном звонка только со словом встречи или при сигнале на микрофоне:
+    браузер может держать сессию микрофона сутками без всякого звонка (правка 1.3.2)."""
     svc = [s.strip().lower() for s in services if s.strip()]
     for key, key_path in users:
+        browser = exe_kind(key_path or key) == "browser"
         titles = [t for t, exe in windows
-                  if same_app(key, key_path, exe) and any(s in t.lower() for s in svc) and not is_noise_title(t)]
+                  if same_app(key, key_path, exe) and any(s in t.lower() for s in svc)
+                  and not is_noise_title(t)
+                  and (not browser or is_browser_meeting_title(t) or signal)]
         if titles:
             return key, titles
     return None
@@ -484,11 +501,14 @@ def service_call_windows(windows, services):
 class MicMeter:
     """Фоновый измеритель микрофона по умолчанию: last_sound — monotonic-время последнего сигнала.
     Замена «кто держит микрофон»: на новых Windows 11 ни ConsentStore, ни Activate(IAudioSessionManager2)
-    не сообщают держателя, поэтому звонком считается окно сервиса + сигнал на микрофоне."""
+    не сообщают держателя, поэтому звонком считается окно сервиса + сигнал на микрофоне.
+    Параллельно копит кольцевой буфер звука — источник для распознавания приветствий без записи."""
 
     def __init__(self):
         self.last_sound = None
         self.thread = None
+        self.rate, self.ch = 16000, 1  # уточняются при открытии устройства
+        self.ring = collections.deque()  # (время, int16-массив): последние ~RING_SECONDS
 
     def start(self):
         if not (self.thread and self.thread.is_alive()):
@@ -504,14 +524,21 @@ class MicMeter:
                 wasapi = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
                 mic = pa.get_device_info_by_index(wasapi["defaultInputDevice"])
                 ch = max(1, min(2, int(mic["maxInputChannels"])))
-                stream = pa.open(format=pyaudio.paInt16, channels=ch, rate=int(mic["defaultSampleRate"]),
+                rate = int(mic["defaultSampleRate"])
+                self.rate, self.ch = rate, ch
+                stream = pa.open(format=pyaudio.paInt16, channels=ch, rate=rate,
                                  input=True, input_device_index=mic["index"], frames_per_buffer=800)
                 while True:
                     data = stream.read(800, exception_on_overflow=False)
+                    now = time.monotonic()
+                    samples = np.frombuffer(data, dtype=np.int16)
                     # «Устройство живо» (фоновый уровень), а не «есть речь»: иначе пауза
                     # в разговоре обрывает запись.
-                    if is_alive(np.frombuffer(data, dtype=np.int16)):
-                        self.last_sound = time.monotonic()
+                    if is_alive(samples):
+                        self.last_sound = now
+                    self.ring.append((now, samples.copy()))
+                    while self.ring and now - self.ring[0][0] > RING_SECONDS:
+                        self.ring.popleft()
             except Exception:
                 time.sleep(3)
             finally:
@@ -521,8 +548,25 @@ class MicMeter:
                     except Exception:
                         pass
 
+    def tail(self, seconds):
+        """Последние `seconds` секунд микрофона как float32, 16 кГц, моно — как Track.tail, но без записи."""
+        now = time.monotonic()
+        chunks = [a for t, a in list(self.ring) if now - t <= seconds]
+        if not chunks:
+            return np.zeros(0, dtype=np.float32)
+        mono = np.concatenate(chunks).reshape(-1, self.ch).mean(axis=1) / 32768.0
+        n = int(len(mono) * 16000 / self.rate)
+        return (np.interp(np.linspace(0, len(mono) - 1, n), np.arange(len(mono)), mono).astype(np.float32)
+                if n else np.zeros(0, dtype=np.float32))
+
 
 _meter = MicMeter()
+
+
+def mic_meter():
+    """Общий измеритель микрофона (запускает поток, если ещё не запущен)."""
+    _meter.start()
+    return _meter
 
 
 def mic_signal_hold(cfg):
@@ -550,7 +594,7 @@ def snapshot(cfg):
     windows = windows_with_exe()
     signal = mic_signal_hold(cfg)
     svc = service_call_windows(windows, cfg["services"])
-    call = match_call(users, windows, cfg["services"])
+    call = match_call(users, windows, cfg["services"], signal)
     call_exe = None
     meter = False
     if call:
@@ -590,7 +634,7 @@ def describe(cfg, lang="ru"):
     svc = [x.strip().lower() for x in cfg["services"] if x.strip()]
     none = "нет" if ru else "none"
     windows = s["windows"]
-    cand = [(t, e) for t, e in windows if any(x in t.lower() for x in svc)]
+    cand = service_windows(windows, cfg["services"])
     lines = [("Приложения с микрофоном: " if ru else "Apps using the microphone: ") + (", ".join(k.split("#")[-1] for k, _ in s["users"]) or none),
              ("Сигнал на микрофоне: " if ru else "Microphone signal: ") + (("есть" if ru else "yes") if mic_signal_hold(cfg) else (none if ru else "none")),
              ("Окна с названием сервиса: " if ru else "Windows with a call-app name: ")
@@ -626,7 +670,7 @@ class Track:
     """Один поток PortAudio -> WAV. Loopback не шлёт данные в тишине, поэтому недостающее добиваем нулями по часам.
     Следит за уровнем звука для диагностики."""
 
-    def __init__(self, pa, dev, path, sound_fn=None, fmt=None):
+    def __init__(self, pa, dev, path, sound_fn=None, fmt=None, lead_seconds=0.0):
         import pyaudiowpatch as pyaudio
         self.name = dev["name"]
         self.sound_fn = sound_fn or has_sound
@@ -640,6 +684,21 @@ class Track:
         self.written, self.t0, self.lock = 0, time.monotonic(), threading.Lock()
         self.level, self.last_cb, self.last_sound = 0.0, 0.0, self.t0
         self.ring = collections.deque()  # (время, int16-массив): последние ~20 с для распознавания приветствия
+        self.lead_frames = 0
+        if lead_seconds > 0:
+            # трек переоткрыт посреди записи: забиваем нулями от начала сессии, чтобы все
+            # system*.wav остались выровнены по времени (process.prepare_audio клеит по позиции).
+            # Кусками по ~1 МБ: разовый bytes на длинную сессию — гигабайты в памяти.
+            self.lead_frames = int(lead_seconds * self.rate)
+            block = max(1, self.rate) * self.ch * 2  # ~1 секунда на блок
+            zeros = b"\x00" * block
+            left = self.lead_frames
+            with self.lock:
+                while left > 0:
+                    n = min(left, self.rate)
+                    self.wav.writeframes(zeros[:n * self.ch * 2])
+                    left -= n
+                self.written = self.lead_frames
         self.stream = pa.open(format=self.fmt, channels=self.ch, rate=self.rate, input=True,
                               input_device_index=dev["index"], frames_per_buffer=1024, stream_callback=self._cb)
 
@@ -665,7 +724,7 @@ class Track:
             self.ring.popleft()
         with self.lock:
             if self.wav is not None:
-                expected = int((now - self.t0) * self.rate) - frames
+                expected = int((now - self.t0) * self.rate) + self.lead_frames - frames
                 if expected - self.written > self.rate * 0.3:
                     self._pad(expected)
                 self.wav.writeframes(data)
@@ -689,7 +748,7 @@ class Track:
     def close(self):
         self.stream.stop_stream(), self.stream.close()
         with self.lock:
-            self._pad(int((time.monotonic() - self.t0) * self.rate))
+            self._pad(int((time.monotonic() - self.t0) * self.rate) + self.lead_frames)
             self.wav.close()
             self.wav = None
 
@@ -829,6 +888,13 @@ def loopback_devices(pa, endpoint_name=None):
     return devs
 
 
+# Переоткрытие системных треков: не чаще раза в 10 минут и не больше 3 за сессию,
+# иначе эпизод system_silent на обычной паузе встречи зацикливает перестройки
+# (после успешного rebuild свежие треки снова молчат 2 минуты — и код вспыхивает заново).
+REBUILD_COOLDOWN = 600
+REBUILD_MAX = 3
+
+
 class Session:
     def __init__(self, folder, meta, manual=False, call_exe=None):
         import pyaudiowpatch as pyaudio
@@ -858,6 +924,8 @@ class Session:
             self.system_tracks = tracks
             self.system = tracks[0]
             self.tracks = [self.mic] + tracks
+            self._sys_files = len(tracks)  # счётчик созданных system*.wav: имена не переиспользуются после rebuild
+            self._rebuild_last, self._rebuild_count = 0.0, 0  # защита от цикла перестроек (см. rebuild)
         except Exception:
             self.pa.terminate()
             raise
@@ -896,23 +964,100 @@ class Session:
             return []
         by_name = {d["name"]: d for d in devs}
         opened = []
-        n = len(self.system_tracks)
         for name in missing:
-            n += 1
+            idx = self._sys_files
+            self._sys_files += 1
             try:
-                # лупбэк — в paFloat32 (см. комментарий в Track)
-                track = Track(pa, by_name[name], self.folder / system_track_name(n), sound_fn=is_alive, fmt=pyaudio.paFloat32)
+                # лупбэк — в paFloat32 (см. комментарий в Track); трек открыт посреди сессии —
+                # lead-забивка нулями от начала, иначе prepare_audio сместит его звук к позиции 0
+                track = Track(pa, by_name[name], self.folder / system_track_name(idx), sound_fn=is_alive,
+                              fmt=pyaudio.paFloat32, lead_seconds=time.monotonic() - self.started)
             except Exception as e:
                 capture_log(f"loopback reopen failed: {name}: {e!r}")
                 continue
             self.system_tracks.append(track)
             self.tracks.append(track)
             opened.append(track.name)
-            capture_log(f"loopback reopened: {name} -> {system_track_name(n)}")
+            capture_log(f"loopback reopened: {name} -> {system_track_name(idx)}")
         if opened:
             self._extra_pa.append(pa)  # стримы живут на этом PyAudio — закроем вместе с сессией
         else:
             pa.terminate()
+        return opened
+
+    def rebuild_silent_system_tracks(self, silent_seconds=120):
+        """Переоткрыть системные треки, когда ни один не слышал звука дольше silent_seconds
+        (эпизод system_silent). При активации связи гарнитура может сменить микс-режим
+        (частоту/профиль) без пересоздания эндпоинта: loopback, открытый до звонка, продолжает
+        слать нули, а дооткрытие по имени (ensure_system_tracks) не срабатывает — имя то же.
+        Проверено 16.12.2026: Zoom в Chrome, «Динамики (HS-220)», device_changed + system_silent,
+        capture.log пуст; свежий loopback того же эндпоинта звук слышит.
+        Ограничения: не чаще REBUILD_COOLDOWN и не больше REBUILD_MAX за сессию — после
+        перестройки треки снова молчат 2 минуты, и без лимитов эпизод зацикливает rebuild
+        на любой тихой паузе встречи (ревью 16.12.2026: 29 перестроек/час на симуляции).
+        Частичная глухота (оглох один выход, второй слышит) не лечится сознательно: отличить
+        «оглох» от «тихая пауза» по одним колбэкам ненадёжно.
+        Старый файл остаётся до момента закрытия, новый пишется в очередной systemN.wav с
+        забивкой нулями от начала сессии (lead_seconds у Track) — склейка в prepare_audio
+        остаётся выровненной. Возвращает список «эндпоинт -> файл»; пусто — ничего не переоткрыто."""
+        now = time.monotonic()
+        if not self.system_tracks or min(now - t.last_sound for t in self.system_tracks) < silent_seconds:
+            return []
+        if now - self._rebuild_last < REBUILD_COOLDOWN or self._rebuild_count >= REBUILD_MAX:
+            return []
+        self._rebuild_last = now
+        import pyaudiowpatch as pyaudio
+        pa = pyaudio.PyAudio()
+        by_name = {}
+        try:
+            for i in range(pa.get_device_count()):
+                d = pa.get_device_info_by_index(i)
+                if d.get("isLoopbackDevice"):
+                    by_name.setdefault(norm_endpoint_name(d["name"]), d)
+        except Exception as e:
+            capture_log(f"system track rebuild enumerate failed: {e!r}")
+            pa.terminate()
+            return []
+        lead = now - self.started
+        new_tracks, replaced, opened = [], [], []
+        for old in self.system_tracks:
+            dev = by_name.get(norm_endpoint_name(old.name))
+            if dev is None:
+                continue  # эндпоинт исчез: его подберёт ensure_system_tracks, если вернётся
+            idx = self._sys_files
+            self._sys_files += 1
+            try:
+                # лупбэк — в paFloat32 (см. комментарий в Track)
+                t = Track(pa, dev, self.folder / system_track_name(idx), sound_fn=is_alive,
+                          fmt=pyaudio.paFloat32, lead_seconds=lead)
+            except Exception as e:
+                capture_log(f"system track rebuild failed: {old.name}: {e!r}")
+                continue
+            new_tracks.append(t)
+            replaced.append(old)
+            opened.append(f"{old.name} -> {system_track_name(idx)}")
+        if not new_tracks:
+            pa.terminate()
+            return []
+        kept = []
+        for old in self.system_tracks:
+            if old not in replaced:
+                kept.append(old)
+                continue
+            try:
+                old.close()
+            except Exception as e:
+                # стрим жив: не выбрасываем из списков, иначе stop() его не закроет,
+                # а wave-читалки увидят незаплатанный заголовок
+                capture_log(f"system track rebuild close failed (kept): {old.name}: {e!r}")
+                kept.append(old)
+        self.system_tracks = new_tracks + kept
+        self.tracks = [self.mic] + self.system_tracks
+        self.system = self.system_tracks[0]
+        self._extra_pa.append(pa)  # стримы живут на этом PyAudio — закроем вместе с сессией
+        self._rebuild_count += 1
+        for line in opened:
+            capture_log(f"system track rebuilt: {line}")
         return opened
 
     def check(self, mic_limit=60, sys_limit=120, devices=False):

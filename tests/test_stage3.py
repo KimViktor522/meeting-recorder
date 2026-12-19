@@ -114,7 +114,7 @@ work = importer.import_meeting(cfg, media=wav, transcript=vtt, title="Alpha sync
 (work / "system2.wav").write_bytes(wav.read_bytes())
 (work / "audio.m4a").write_bytes(b"partial output from a previous run")
 final = process.process(work, cfg)
-assert final.parent == rules.meetings_root("Alpha", cfg) and final.name.startswith("2026-05-04_Alpha_sync"), final  # проект — по названию встречи
+assert final.parent == rules.meetings_root("Alpha", cfg) and final.name.startswith("2026-05-04_10-00_Alpha_sync"), final  # проект — по названию встречи; дата и время в имени
 for name in ("audio.m4a", "transcript.md", "protocol.md", "source.wav", "meta.json"):
     assert (final / name).exists(), name
 assert not (final / "mono16.wav").exists() and wav.exists()  # исходник не тронут
@@ -125,6 +125,21 @@ assert "[00:05] **Анна:** Начинаем встречу" in t
 prot = (final / "protocol.md").read_text(encoding="utf-8")
 assert "[01:10](audio.m4a#t=70)" in prot and "50:00" not in prot and "Проверка источников: подтверждено ссылок — 1, снято несуществующих — 1" in prot
 assert "[мм:сс]" in MD_SEEN[-1][0]  # промт требует источники
+
+# ---------- owner_name: владелец записи подписывается в промте полным именем ----------
+assert "Виктор Ким" in MD_SEEN[-1][0]  # дефолт из settings.DEFAULTS попал в инструкцию дефолтного промта
+d = pathlib.Path(tempfile.mkdtemp(prefix="mr_owner_"))
+(d / "meta.json").write_text(json.dumps({"start": "2026-05-04T10:00", "title": "t"}, ensure_ascii=False), encoding="utf-8")
+(d / "transcript.md").write_text("[00:02] **Я:** начало\n", encoding="utf-8")
+cfg["protocol"]["owner_name"] = ""
+process.write_protocol(d, cfg, "ru")
+assert "Виктор Ким" not in MD_SEEN[-1][0]  # пустое имя - инструкция не добавляется (обратная совместимость)
+cfg["protocol"]["owner_name"] = "Виктор Ким"
+cfg["protocol"]["prompt"] = "Свой промт для {owner_name}."
+process.write_protocol(d, cfg, "ru")
+assert MD_SEEN[-1][0].startswith("Свой промт для Виктор Ким.")  # подстановка в свой шаблон
+assert "владелец записи Виктор Ким" in MD_SEEN[-1][0]  # инструкция добавлена и к своему промту
+cfg["protocol"]["prompt"] = ""
 
 # б) только медиа: whisper по моно, без имён говорящих
 models.load_model = lambda name: FakeModel()

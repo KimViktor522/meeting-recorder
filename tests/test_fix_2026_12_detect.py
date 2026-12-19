@@ -78,4 +78,70 @@ assert not capture.call_alive(CFG, {"users": [], "windows": [("Толк - Google
                                     "signal": True}, CHROME), \
     "мессенджер-вкладка + фоновый сигнал микрофона — не звонок (регресс diagnose 18:46)"
 
+# ---------- 1.3.2: браузер-держатель микрофона - звонок только со словом встречи или сигналом ----------
+assert capture.match_call([("chrome.exe", CHROME)], [("Толк - Google Chrome", CHROME)], CFG["services"]) is None, \
+    "зомби-звонок: браузер держит сессию микрофона, сигнала нет, слова встречи нет"
+assert capture.match_call([("chrome.exe", CHROME)], [("Толк - Google Chrome", CHROME)], CFG["services"], signal=True) == \
+    ("chrome.exe", ["Толк - Google Chrome"]), "сигнал на микрофоне - вкладка мессенджера считается"
+assert capture.match_call([("chrome.exe", CHROME)], [("Встреча — Толк - Google Chrome", CHROME)], CFG["services"]) == \
+    ("chrome.exe", ["Встреча — Толк - Google Chrome"]), "слово встречи - звонок даже в тишине"
+assert capture.match_call([("chrome.exe", CHROME)], [("Толк - Google Chrome", CHROME),
+                                                     ("Joining the meeting — Толк - Google Chrome", CHROME)],
+                          CFG["services"]) == ("chrome.exe", ["Joining the meeting — Толк - Google Chrome"]), \
+    "вкладки без слова встречи отфильтрованы"
+
+# ---------- 1.3.2: «Пропустить» и память ответов устаревают без «конца звонка» ----------
+import time
+
+from meeting_recorder import app as app_mod, i18n
+
+a = app_mod.App()
+a.skipped, a.skip_deadline = True, 0.0
+a.asked = {"старый": 0.0, "свежий": time.monotonic()}
+a.forget_stale(time.monotonic())
+assert not a.skipped, "просроченный «Пропустить» снимается даже при вечном «звонке» (регресс 1.3.1)"
+assert "старый" not in a.asked and "свежий" in a.asked, "память ответов чистится по TTL"
+a.asked = {"свежий": time.monotonic()}
+a.forget_stale(time.monotonic() + app_mod.ASKED_TTL + 1)
+assert not a.asked, "по истечении TTL забывается всё"
+
+# ---------- 1.3.2: все коды предупреждений имеют перевод (регресс KeyError warn_system_no_data) ----------
+for code in ("mic_silent", "system_silent", "system_no_data", "stream_stopped", "device_changed"):
+    assert f"warn_{code}" in i18n.S, f"нет перевода warn_{code}"
+assert "rule_skip_notify" in i18n.S and "{}" in i18n.S["rule_skip_notify"][0], "нет текста уведомления о пропуске по правилу"
+
+# ---------- 1.3.4: пропущенный звонок забывается, когда его окна исчезли ----------
+a2 = app_mod.App()
+exe2 = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+a2.asked = {(exe2, ("Встреча — Толк - Google Chrome",)): 0.0, (exe2, ("Толк - Google Chrome",)): 0.0}
+a2.prune_asked({"windows": [("Толк - Google Chrome", exe2), ("Блокнот", None)]})
+assert (exe2, ("Встреча — Толк - Google Chrome",)) not in a2.asked, \
+    "вышел из встречи (окно исчезло) - решение забыто, перезаход спросит снова"
+assert (exe2, ("Толк - Google Chrome",)) in a2.asked, "живая вкладка решение держит"
+assert app_mod.SKIP_MUTE == 120, "тишина после «Пропустить» - 2 минуты, не 10"
+
+# ---------- 1.3.5: файлы материалов (.md/.pptx) - не окна звонка ----------
+assert capture.is_noise_title("Текст_доклада_встреча_1_итог.md - Google Chrome"), "файл материалов - не звонок"
+assert capture.is_noise_title("Презентация_встреча_1.pptx - PowerPoint")
+assert not capture.is_noise_title("Встреча - 40 минут")
+assert not capture.is_noise_title("telemost.yandex.ru - Google Chrome"), "адрес сайта - не расширение файла"
+assert capture.service_call_windows([("Текст_доклада_встреча_1_итог.md - Google Chrome", CHROME)], CFG["services"]) == [], \
+    "вкладка .md не создаёт «звонок» по слову встречи"
+
+# ---------- 1.3.5: кольцо микрофона без записи + переспрос по приветствию ----------
+import numpy as np
+
+m = capture.MicMeter()
+m.rate, m.ch = 8000, 1
+m.ring.append((time.monotonic() - 1, np.full(8000, 1000, dtype=np.int16)))
+clip = m.tail(10)
+assert clip.dtype == np.float32 and len(clip) == 16000, "tail: 1 с при 8 кГц -> 16000 сэмплов 16 кГц"
+
+a3 = app_mod.App()
+key3 = (exe2, ("Встреча — Толк - Google Chrome",))
+a3.asked = {key3: time.monotonic()}
+a3.skipped = True
+a3.allow_reask(key3)
+assert not a3.asked and not a3.skipped, "приветствие без записи снимает запрет переспроса"
+
 print("test_fix_2026_12_detect OK")

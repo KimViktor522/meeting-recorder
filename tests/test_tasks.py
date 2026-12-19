@@ -24,6 +24,9 @@ date: 2026-12-14
 ---
 # Протокол: Синк
 
+## Тема
+Обсуждение годовых отчётов
+
 ## Участники
 - Я, Петя
 
@@ -58,6 +61,17 @@ assert tasks.parse("## Задачи\nнет\n") == []
 assert tasks.parse("## Итоги\n- что-то\n") == []
 en = tasks.parse("## Action items\n| Task | Owner | Due | Source |\n| --- | --- | --- | --- |\n| Ship it | Me | tomorrow | [01:00] |\n")
 assert en[0]["title"] == "Ship it" and en[0]["source"] == "[01:00]"
+
+# ---------- тема встречи из протокола ----------
+assert tasks.parse_topic(MD) == "Обсуждение годовых отчётов"
+assert tasks.parse_topic("## Тема: Внедрение графика отпусков\n") == "Внедрение графика отпусков"  # текст на строке заголовка
+assert tasks.parse_topic("## Topic\nQuarterly sync\n") == "Quarterly sync"
+md_no_topic = MD.split("## Тема\nОбсуждение годовых отчётов\n\n", 1)[0] + MD.split("## Тема\nОбсуждение годовых отчётов\n\n", 1)[1]
+assert tasks.parse_topic(md_no_topic) == "обсудили"  # раздела нет — первая строка «Итогов»
+assert tasks.parse_topic("## Итоги\n- обсудили [12:00](audio.m4a#t=720)\n") == "обсудили"  # ссылка-таймкод снята
+assert tasks.parse_topic("## Итоги\nнет\n") == ""
+assert tasks.parse_topic("## Задачи\n| a | b |\n") == ""
+assert tasks.parse_topic("") == ""
 
 # ---------- сроки ----------
 assert tasks.parse_due("завтра", TODAY) == "2026-12-15"
@@ -174,6 +188,7 @@ assert [i["status"] for i in st["items"]] == ["created", "created"], st
 assert all(i["task_id"] == "task123" and i["list_id"] == "L1" for i in st["items"])
 notes = [c3[3]["notes"] for c3 in seen if c3[0] == "POST" and "/lists/" in c3[1]]
 assert "Синк" in notes[-1] and "Alpha" in notes[-1] and str(folder / "protocol.md") in notes[-1]
+assert "2026-12-14 10:00" in notes[-1] and "Тема: Обсуждение годовых отчётов" in notes[-1], notes[-1]  # время и тема встречи
 assert str(folder) not in tasks._pending_file().read_text(encoding="utf-8")  # очередь пуста
 created_before = len([c3 for c3 in seen if c3[0] == "POST" and "/lists/" in c3[1]])
 tasks.sync(folder, cfg2, "ru")  # повторная обработка той же встречи

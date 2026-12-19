@@ -1,5 +1,36 @@
 # Changelog
 
+## 1.4.0
+- Meeting folders now carry the recording start time, not just the date: `_Inbox\Встречи\<проект>\<дата>_<время>_<название>\` (e.g. `2026-12-16_18-03_Ручная запись`), so back-to-back meetings on the same day no longer collapse into `_2` names and each folder tells when it happened. Imports use the media file's timestamp, live recordings the moment recording started.
+- The default minutes prompt (ru and en) now asks the LLM for a first «Тема»/«Topic» section: a 3-8 word title of what the meeting was actually about. The section needs no timecode source.
+- Google Tasks notes now include the meeting time and that topic: «Из встречи «…» 2026-12-16 18:03 / Тема: … / Проект / Источник / Протокол». Protocols without a «Тема» section (older folders, custom prompts) fall back to the first meaningful line of «Итоги»/«Summary»; no fallback text — no topic line.
+- The `{date}` placeholder passed to the minutes prompt now includes the time (e.g. `2026-12-16 18:03`).
+
+## 1.3.7
+- Fixed «Системный звук (собеседники)» going silent mid-recording: when a call starts, the headset may switch its audio mix mode (sample rate/profile) without re-creating the endpoint, and the WASAPI loopback track opened before the call keeps receiving digital silence while a fresh loopback of the same endpoint hears everything. Endpoint names do not change, so the existing re-open-by-name logic never fired. Now the first «system_silent» episode (2+ minutes of silence on all system tracks) rebuilds the system tracks from a fresh enumeration: the old files keep audio up to that moment, the new ones (next systemN.wav) are zero-padded from the session start, so the mixed «Собеседник» channel stays time-aligned (live-verified: new track hears the call, head = zeros, tail = call audio). The rebuild is rate-limited (once per 10 minutes, max 3 per session) — otherwise a silent stretch of a healthy meeting would re-trigger it every ~2 minutes (independent code review: 29 rebuilds / 20 GB of zeros per simulated quiet hour). Mid-session tracks opened by the regular endpoint re-open path get the same zero padding now; a partially deaf endpoint (one output deaf, another audible) stays a documented limitation.
+
+## 1.3.6
+- New setting «Моё имя (владелец записи)» on the Protocol tab (`protocol.owner_name`, default «Виктор Ким»): the minutes prompt now tells the LLM that the participant speaking from the recording's point of view («Я», the first speaker) is this person, so the Participants section and the Task table's Owner column use the full name instead of «Я» — no more «Я (Федя) (уточнить)». The note is appended to both the default prompt and a custom one; an empty value keeps the old behavior. Custom templates can also use the new `{owner_name}` placeholder.
+
+## 1.3.5
+- Document files whose names contain a meeting word («Текст_доклада_встреча_1_итог.md», «Презентация_встреча_1.pptx») no longer look like call windows: open meeting materials do not trigger the «Записать?» prompt.
+- After answering «Пропустить» the app keeps listening to the microphone without recording: if a greeting («привет», «добрый день», …) is heard again in the live call at least 3 minutes after the answer, the «Записать?» question is offered again. The microphone ring buffer of the level meter (previously discarded audio) feeds the same light recognition model used for the post-start greeting.
+- The diagnostics window now lists only windows that actually count as call candidates (noise and document windows hidden).
+
+## 1.3.4
+- After answering «Пропустить» the ask dialog is muted for only 2 minutes (was 10), so the next meeting asks almost right away.
+- A skipped call is forgotten as soon as its windows disappear (leaving the meeting, the tab title changing back), even if the browser never releases the microphone session: re-entering the same Толк tab asks again. Previously the "one question per call" memory only cleared on the call "ending", which never happened while a browser tab silently held the microphone.
+- Tray «Пропустить встречу» now applies the same 2-minute mute.
+
+## 1.3.3
+- Skipping a call by a rule (e.g. «Учёба ВШЭ») now shows a tray notification («Звонок пропущен правилом …») and a line in the events log; previously the skip was completely silent and looked like the detector not working.
+
+## 1.3.2
+- Fixed the missing «Записать?» prompt after "Skip": a browser tab (e.g. «Толк») holding the microphone session around the clock made the detector see a never-ending call, and the skip timeout could only be reset by the call ending, so no later meeting ever asked again. The skip timeout and the remembered answers now expire on their own (10 minutes / 6 hours).
+- A browser holding the microphone is only a call when a meeting tab is actually open («Встреча…», "meeting", …) or the microphone carries a signal; a silently held session plus an open messenger tab no longer means a call.
+- The app's own windows («Meeting Recorder — Настройки») are excluded from call-service windows: their titles contain "meeting" and could attribute the call to the app itself.
+- Added the missing translation for the `system_no_data` warning; it crashed the main loop every 3 seconds during a recording whose system tracks received no data at all.
+
 ## 1.3.1
 - The «Папка / Folder» field of a project now works: meetings of a project with a folder set are saved straight into that folder (`<date>_<title>` inside it). Projects without a folder keep the old layout (`<meetings folder>\_Inbox\Meetings\<project>`). Previously the field was displayed but ignored — every meeting went to `_Inbox` regardless.
 

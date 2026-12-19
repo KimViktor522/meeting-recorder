@@ -38,7 +38,7 @@ def slug(text, limit=50):
 
 def meetings_root(project, cfg):
     """Встречи проекта — в его папку, если она задана (поле «Папка»); иначе в <output>/_Inbox/Встречи/<проект>/
-    (без проекта — «Без проекта»); внутри — <дата>_<тема>."""
+    (без проекта — «Без проекта»); внутри — <дата>_<время>_<тема>."""
     ru = settings.ui_language(cfg) == "ru"
     known = next((p for p in cfg["projects"] if p["name"] == project), None)
     if known and str(known.get("path", "")).strip():

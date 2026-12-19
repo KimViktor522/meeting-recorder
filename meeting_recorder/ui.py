@@ -570,17 +570,22 @@ class SettingsWindow:
         self.key_lbl = ttk.Label(f, text=t("key_saved") if self.key_stored else "", foreground="gray")
         self.key_lbl.grid(row=4, column=1, sticky="w")
         ttk.Button(f, text=t("key_clear"), command=self.drop_key).grid(row=4, column=2, padx=6)
-        ttk.Label(f, text=t("privacy"), wraplength=680, foreground="#a33", justify="left").grid(row=5, column=0, columnspan=3, sticky="w", pady=8)
+        ttk.Label(f, text=t("owner_name")).grid(row=5, column=0, sticky="w", pady=5)
+        self.owner_name = tk.StringVar(value=p.get("owner_name", ""))
+        self.owner_w = attach_edit_menu(ttk.Entry(f, textvariable=self.owner_name), t)
+        self.owner_w.grid(row=5, column=1, sticky="we")
+        ttk.Label(f, text=t("owner_hint"), wraplength=680, foreground="gray", justify="left").grid(row=6, column=0, columnspan=3, sticky="w")
+        ttk.Label(f, text=t("privacy"), wraplength=680, foreground="#a33", justify="left").grid(row=7, column=0, columnspan=3, sticky="w", pady=8)
         row = ttk.Frame(f)
-        row.grid(row=6, column=0, columnspan=3, sticky="w")
+        row.grid(row=8, column=0, columnspan=3, sticky="w")
         ttk.Button(row, text=t("test"), command=self.test_protocol).pack(side="left")
         self.prot_msg = ttk.Label(row, text="", wraplength=520)
         self.prot_msg.pack(side="left", padx=10)
-        ttk.Label(f, text=t("prompt") + "  " + t("prompt_hint")).grid(row=7, column=0, columnspan=3, sticky="w", pady=(12, 2))
+        ttk.Label(f, text=t("prompt") + "  " + t("prompt_hint")).grid(row=9, column=0, columnspan=3, sticky="w", pady=(12, 2))
         self.prompt = tk.Text(f, height=9, wrap="word")
         self.prompt.insert("1.0", p.get("prompt", ""))
-        self.prompt.grid(row=8, column=0, columnspan=3, sticky="nsew")
-        f.rowconfigure(8, weight=1)
+        self.prompt.grid(row=10, column=0, columnspan=3, sticky="nsew")
+        f.rowconfigure(10, weight=1)
 
     def on_provider(self, _=None):
         code = self._code(self.prov)
@@ -800,7 +805,8 @@ class SettingsWindow:
         c["whisper"] = {"model": self.model.get(), "language": self._code(self.w_lang)}
         key = self.p_key.get().strip() or self.key_stored
         c["protocol"] = {"provider": self._code(self.prov), "base_url": self.p_url.get().strip(), "model": self.p_model.get().strip(),
-                         "api_key_enc": settings.protect(key) if key else "", "prompt": self.prompt.get("1.0", "end").strip()}
+                         "api_key_enc": settings.protect(key) if key else "", "prompt": self.prompt.get("1.0", "end").strip(),
+                         "owner_name": self.owner_name.get().strip()}
         c["tasks"] = self._tasks_cfg()
         c["first_run_done"] = True
         return c

@@ -26,6 +26,9 @@ ACTIVATE_EVENT = "Local\\MeetingRecorderActivate"
 POLL = 3  # секунды
 DEVICE_CHECK_EVERY = 5  # тиков (≈15 с): создание PortAudio дороже обычного опроса
 TRACK_CHECK_EVERY = 4  # тиков (≈12 с): дооткрытие loopback-треков (выход сменился/наушники подключили позже); смещено, чтобы не совпадать с DEVICE_CHECK
+ASKED_TTL = 6 * 3600  # сколько помнить ответ на звонок: вкладка с тем же заголовком назавтра должна спросить снова
+SKIP_MUTE = 120  # тишина после «Пропустить»: гасит повтор вопроса при смене заголовков вкладок (подключение -> встреча), новую встречу спросит быстро
+GREET_REARM = 180  # не раньше чем через столько после ответа повторное «привет» снова открывает вопрос
 
 
 _log_lock_fd = None
@@ -88,7 +91,7 @@ class App:
         self.paused = self.stopping = self.skipped = False
         self.skip_deadline = 0.0
         self.ask_open = False        # открыт ли сейчас запрос «Записать?»
-        self.asked = {}              # идентификатор звонка -> решение (record/skip/ask)
+        self.asked = {}              # идентификатор звонка -> время решения (monotonic); чистится по ASKED_TTL
         self.last_active = 0.0
         self.icon = None
         self.state = ("idle", "")
@@ -98,6 +101,8 @@ class App:
         self.active_warns = set()
         self.dev_flag = False
         self.tick = 0
+        self.greet_watch = None  # идентификатор звонка, для которого слушаем приветствие без записи
+        self.greet_hit = None    # приветствие услышано без записи: главный цикл применит разблокировку
 
     @property
     def t(self):
@@ -153,6 +158,15 @@ class App:
         except Exception:
             pass
 
+    def notify(self, text):
+        """Баллон в трее + строка в журнале; без иконки (ранняя инициализация) - только журнал."""
+        self.event(text)
+        try:
+            if self.icon:
+                self.icon.notify(text, about.APP_NAME)
+        except Exception:
+            pass
+
     def levels(self):
         s = self.session
         return s.levels() if s else None
@@ -170,6 +184,7 @@ class App:
             return False
         self.session.call_key = call_key
         self.session.call_exe = call_exe
+        self.greet_watch = None  # у записи свой слушатель приветствия
         self.last_active = time.monotonic()
         self.active_warns, self.dev_flag = set(), False
         self.set_status("rec", meta["title"])
@@ -223,13 +238,14 @@ class App:
             ident = self.call_identity(call_key, titles, call_exe)
         if action == "skip":
             self.skipped = True
-            self.asked[ident] = "skip"
+            self.asked[ident] = time.monotonic()
+            self.notify(self.t("rule_skip_notify", rule))
             return
         meta = {"title": title, "attendees": (ev or {}).get("attendees", []), "titles": titles, "rule": rule, "action": action,
                 "project_rule": project, "start": dt.datetime.now().isoformat(timespec="seconds")}
         if self.start(meta, call_key=call_key, call_exe=call_exe):
             self.session.call_identity = ident
-            self.asked[ident] = action
+            self.asked[ident] = time.monotonic()
             if cfg_g(self.cfg)["enabled"]:
                 self.arm_greeting(self.session)
             if action == "ask":
@@ -263,7 +279,7 @@ class App:
             return
         if choice == "skip":
             self.skipped = True
-            self.skip_deadline = time.monotonic() + 600  # 10 минут на этот же звонок не переспрашиваем
+            self.skip_deadline = time.monotonic() + SKIP_MUTE
             self.finish(discard=True, reason="user choice")
         else:
             # Явный ответ «Записать» — запись становится постоянной сразу:
@@ -283,9 +299,75 @@ class App:
             except Exception as e:
                 self.log(f"ensure_system_tracks: {e!r}")
         codes = set(self.session.check()) | ({"device_changed"} if self.dev_flag else set())
+        if "system_silent" in codes and "system_silent" not in self.active_warns:
+            # системные треки молчат 2+ минуты: loopback мог оглохнуть при смене микс-режима
+            # гарнитуры (см. rebuild_silent_system_tracks). Предупреждение остаётся, но запись чинится сама.
+            try:
+                opened = self.session.rebuild_silent_system_tracks()
+            except Exception as e:
+                self.log(f"rebuild_silent_system_tracks: {e!r}")
+                opened = []
+            if opened:
+                self.event("REBUILD system tracks: " + "; ".join(opened))
         for code in codes - self.active_warns:
             self.warn(code)
         self.active_warns = codes
+
+    def forget_stale(self, now):
+        """«Пропустить» и память ответов устаревают сами, без привязки к «звонок кончился»:
+        держатель микрофона, не отпускающий сессию (вкладка браузера держит её сутками),
+        делал звонок вечным и навсегда отключал вопросы о записи (правка 1.3.2)."""
+        if self.skipped and now > self.skip_deadline:
+            self.skipped = False
+        stale = [k for k, ts in self.asked.items() if now - ts > ASKED_TTL]
+        for k in stale:
+            del self.asked[k]
+
+    def prune_asked(self, snap):
+        """Звонок, чьи окна исчезли (вышел из встречи, вкладка сменила заголовок), забывается -
+        даже если держатель микрофона (браузер) сессию не отпустил: перезаход в ту же
+        встречу и на ту же вкладку спросит снова."""
+        if not self.asked:
+            return
+        visible = {w[0] for w in (snap.get("windows") or [])}
+        gone = []
+        for k in self.asked:
+            titles = k[1] if isinstance(k, tuple) else (k,)
+            if titles and not any(t in visible for t in titles):
+                gone.append(k)
+        for k in gone:
+            del self.asked[k]
+
+    def allow_reask(self, ident):
+        """Приветствие услышано без записи: забыть ответ на этот звонок - главный цикл спросит снова."""
+        self.asked.pop(ident, None)
+        self.skipped = False
+        self.skip_deadline = 0.0
+        self.event("GREETING -> re-ask allowed")
+
+    def _greet_rearm(self, ident):
+        """Колбэк потока приветствия: главный цикл применит разблокировку в следующем тике."""
+        def hit(_phrase):
+            self.greet_hit = ident
+        return hit
+
+    def arm_greet_watch(self, ident, alive, now):
+        """После «Пропустить» слушаем микрофон: повторное «привет» в живом звонке снова
+        предложит запись (не раньше чем через GREET_REARM после ответа)."""
+        if not alive:
+            self.greet_watch = None
+            return
+        if self.greet_watch == ident:
+            return  # слушатель уже стоит
+        if ident in self.asked and cfg_g(self.cfg)["enabled"] and not self.ask_open \
+                and now - self.asked.get(ident, now) > GREET_REARM:
+            self.greet_watch = ident
+            self.event("LISTEN for greeting after skip")
+            threading.Thread(target=greeting.listen_idle, daemon=True,
+                             args=(capture.mic_meter(), self.cfg, self._greet_rearm(ident), log,
+                                   lambda i=ident: self.session is None and self.greet_watch == i)).start()
+        elif self.greet_watch != ident:
+            self.greet_watch = None  # звонок сменился/рано переспрашивать - слушатель не нужен
 
     def loop(self):
         streak = 0
@@ -310,6 +392,11 @@ class App:
                             self.finish()
                 elif snap["call"] and not self.paused:
                     ident = self.call_identity(snap["call"][0], snap["call"][1], snap.get("call_exe"))
+                    if self.greet_hit is not None:
+                        self.allow_reask(self.greet_hit)
+                        self.greet_hit = None
+                    self.forget_stale(now)
+                    self.prune_asked(snap)
                     # звонок живой, пока держатель микрофона — приложение звонка,
                     # ИЛИ сигнал на микрофоне при открытом окне сервиса
                     alive = capture.call_alive(cfg, snap, snap.get("call_exe"))
@@ -317,8 +404,7 @@ class App:
                         # микрофон отпущен — звонок окончен: забываем решение, чтобы следующий
                         # звонок (даже с тем же заголовком окна) снова можно было спросить
                         self.asked.pop(ident, None)
-                        if self.skipped and time.monotonic() > self.skip_deadline:
-                            self.skipped = False
+                        self.greet_watch = None
                     if self.skipped and not alive:
                         self.skipped = False
                     if alive and not self.skipped and ident not in self.asked:
@@ -328,10 +414,12 @@ class App:
                             self.decide_and_start(*snap["call"], call_exe=snap.get("call_exe"), ident=ident)
                     else:
                         streak = 0
+                        self.arm_greet_watch(ident, alive, now)
                 else:
                     streak = 0
                     if not snap["call"]:
                         self.asked.clear()
+                        self.greet_watch = None
             except Exception as e:
                 log(f"loop error: {e!r}")
             time.sleep(POLL)
@@ -355,6 +443,7 @@ class App:
     def skip_current(self, *_):
         if self.session:
             self.skipped = True
+            self.skip_deadline = time.monotonic() + SKIP_MUTE
             self.finish(discard=True, reason="tray skip")
 
     def quit(self, *_):

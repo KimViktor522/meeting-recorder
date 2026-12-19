@@ -20,8 +20,10 @@ SECTION = re.compile(r"^#{1,6}\s*(задач|action items).*$", re.I | re.M)
 SEP_ROW = re.compile(r"^[-:\s]*$")
 NO_OWNER = ("", "не указан", "нет", "none", "-", "n/a", "not specified", "не назначен", "уточняется")
 MONTHS = {"янв": 1, "февр": 2, "мар": 3, "апр": 4, "ма": 5, "июн": 6, "июл": 7, "авг": 8, "сент": 9, "окт": 10, "нояб": 11, "дек": 12}
-NOTES = {"ru": "Из встречи «{title}» {date}\nПроект: {project}\nИсточник: {source}\nПротокол: {path}",
-         "en": "From meeting “{title}” {date}\nProject: {project}\nSource: {source}\nMinutes: {path}"}
+NOTES = {"ru": "Из встречи «{title}» {when}\n{topic_line}Проект: {project}\nИсточник: {source}\nПротокол: {path}",
+         "en": "From meeting “{title}” {when}\n{topic_line}Project: {project}\nSource: {source}\nMinutes: {path}"}
+TOPIC_HEAD = re.compile(r"^#{1,6}\s*(?:тема|topic)\b[ \t]*:?[ \t]*(.*)$", re.I | re.M)
+SUMMARY_HEAD = re.compile(r"^#{1,6}\s*(?:итоги|summary)\s*$", re.I | re.M)
 
 
 def _log(msg):
@@ -66,6 +68,38 @@ def _src(*texts):
 
 def _clean(text):
     return text.strip().strip("*_").strip()
+
+
+def _md_text(line):
+    """Строка протокола -> чистый текст: без буллета, ссылок-таймкодов, предупреждений и markdown-разметки."""
+    line = re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", line.strip())  # маркер списка
+    line = re.sub(r"\[\d{1,3}:\d{2}\]\([^)]+\)", "", line)  # ссылка-таймкод [12:34](audio.m4a#t=..) — убрать
+    line = re.sub(r"\[([^\]]*)\]\([^)]+\)", r"\1", line)  # обычная [текст](ссылка) -> текст
+    line = re.sub(r"\s*⚠.*$", "", line)
+    return _clean(REF.sub("", line))
+
+
+def parse_topic(md):
+    """Тема встречи из протокола: раздел «Тема»/«Topic» (текст на строке заголовка или первой строкой под ним),
+    иначе первая содержательная строка «Итогов»/«Summary». Нет ни того, ни другого — «»."""
+    m = TOPIC_HEAD.search(md)
+    if m:
+        text = m.group(1).strip()
+        if not text:
+            nxt = re.search(r"^#{1,6}\s", md[m.end():], re.M)
+            body = md[m.end():m.end() + nxt.start()] if nxt else md[m.end():]
+            text = next((l.strip() for l in body.splitlines() if l.strip()), "")
+        if text:
+            return _md_text(text)[:120]
+    m = SUMMARY_HEAD.search(md)
+    if m:
+        nxt = re.search(r"^#{1,6}\s", md[m.end():], re.M)
+        body = md[m.end():m.end() + nxt.start()] if nxt else md[m.end():]
+        for line in body.splitlines():
+            t = _md_text(line)
+            if t and not re.fullmatch(r"(нет|none)\.?", t, re.I):
+                return t[:120]
+    return ""
 
 
 def parse_due(text, today=None):
@@ -169,8 +203,18 @@ def pick_list(items, title=""):
 
 
 def _notes(meta, item, folder, lang):
-    return NOTES[lang].format(title=meta.get("title", ""), date=(meta.get("start", "") or "")[:10],
-                              project=meta.get("project") or "-", source=item.get("source") or "-", path=folder / "protocol.md")
+    topic = ""
+    p = folder / "protocol.md"
+    if p.exists():
+        try:
+            topic = parse_topic(p.read_text(encoding="utf-8"))
+        except OSError:
+            pass
+    label = "Тема" if lang == "ru" else "Topic"
+    topic_line = f"{label}: {topic}\n" if topic else ""
+    return NOTES[lang].format(title=meta.get("title", ""), when=(meta.get("start", "") or "")[:16].replace("T", " "),
+                              topic_line=topic_line, project=meta.get("project") or "-",
+                              source=item.get("source") or "-", path=folder / "protocol.md")
 
 
 def create(token, list_id, item, notes):
